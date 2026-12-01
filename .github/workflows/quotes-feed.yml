@@ -4,6 +4,8 @@ name: quotes-feed
 # (single force-pushed commit, no history growth). Public market data only.
 on:
   workflow_dispatch:
+  push:
+    branches: [claude/scan-test]
   schedule:
     - cron: "7,37 12-23 * * 1-5"
     - cron: "7,37 0-1 * * 2-6"
@@ -15,7 +17,7 @@ concurrency:
 jobs:
   feed:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

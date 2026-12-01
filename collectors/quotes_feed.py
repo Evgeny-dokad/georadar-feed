@@ -101,6 +101,34 @@ def usdils():
     return fx
 
 
+def yahoo_batch(symbols):
+    """Last daily bar for every symbol (today's bar is live-updating, delayed) in chunks."""
+    out = {}
+    ysym = {s: s.replace("/", "-").replace("^", "-P") for s in symbols}
+    rev = {v: k for k, v in ysym.items()}
+    ys = list(rev)
+    for i in range(0, len(ys), 400):
+        chunk = ys[i:i + 400]
+        try:
+            df = yf.download(chunk, period="5d", interval="1d", progress=False, group_by="ticker",
+                             threads=True, auto_adjust=False)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"yahoo batch {i}: {type(e).__name__}")
+            continue
+        for y in chunk:
+            try:
+                d = df[y][["Close", "Volume"]].dropna()
+                if len(d) < 2:
+                    continue
+                last, prev = float(d["Close"].iloc[-1]), float(d["Close"].iloc[-2])
+                out[rev[y]] = {"price": round(last, 4), "prev_close": round(prev, 4),
+                               "chg": round(last - prev, 4), "chg_pct": round((last / prev - 1) * 100, 3),
+                               "volume": float(d["Volume"].iloc[-1]), "date": str(d.index[-1].date())}
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
 def session_ny():
     ny = NOW.astimezone(ZoneInfo("America/New_York"))
     if ny.weekday() >= 5:
@@ -134,15 +162,26 @@ def main():
     ts = NOW.isoformat().replace("+00:00", "Z")
     hist = load_hist()
     quotes = {}
+    # 1) Current prices: Yahoo daily bars in batches (today's bar updates during the session).
+    yq = yahoo_batch([r[0] for r in scan if r[1] is not None])
     for sym, price, chg_pct, chg, vol, mcap, sector, industry, exch in scan:
-        if price is None:
+        y = yq.get(sym)
+        if y:
+            q = {"t": sym, "price": y["price"], "chg": y["chg"], "chg_pct": y["chg_pct"], "volume": y["volume"],
+                 "prev_close": y["prev_close"], "mcap": mcap, "bar_date": y["date"], "ts": ts,
+                 "kind": "current" if y["date"] == ny.date().isoformat() else "close",
+                 "session": sess, "src": "Yahoo Finance (batch, delayed)",
+                 "url": f"https://finance.yahoo.com/quote/{sym}"}
+        elif price is not None:
+            q = {"t": sym, "price": price, "chg": chg, "chg_pct": chg_pct, "volume": vol, "mcap": mcap,
+                 "ts": ts, "kind": "close", "session": sess,
+                 "src": "Nasdaq screener (last close, not intraday)",
+                 "url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}"}
+        else:
             continue
-        q = {"t": sym, "price": price, "chg": chg, "chg_pct": chg_pct, "volume": vol, "mcap": mcap,
-             "ts": ts, "session": sess, "src": "Nasdaq screener (delayed)",
-             "url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}"}
         vs = [v for v in hist["v"].get(sym, []) if v]
-        if vol and len(vs) >= 10:
-            q["rvol"] = round(vol / (sum(vs) / len(vs)), 2)
+        if q["volume"] and len(vs) >= 10:
+            q["rvol"] = round(q["volume"] / (sum(vs) / len(vs)), 2)
             q["rvol_days"] = len(vs)
         quotes[sym] = q
     # Daily close history: written once per trading day after the close.
@@ -152,7 +191,7 @@ def main():
         n = len(hist["dates"])
         for sym, q in quotes.items():
             hist["v"][sym] = ([*hist["v"].get(sym, [])] + [q["volume"]])[-n:]
-            hist["c"][sym] = ([*hist["c"].get(sym, [])] + [q["price"]])[-n:]
+            hist["c"][sym] = ([*hist["c"].get(sym, [])] + [q["price"]])[-n:]  # after close: price = session close
         with open("feed/market_hist.json", "w") as f:
             json.dump(hist, f, separators=(",", ":"))
     idx_raw = batch_changes(list(INDICES.values()))
@@ -164,8 +203,9 @@ def main():
         "generated_at": ts,
         "elapsed_s": round(time.time() - t0, 1),
         "session": sess,
-        "delay_note": "Prices are delayed (Nasdaq screener ~15 min in session); not real-time.",
+        "delay_note": "Delayed, not real-time. kind=current: today's Yahoo bar (~15 min delay + run interval); kind=close: last session close.",
         "n_quotes": len(quotes),
+        "n_current": sum(1 for q in quotes.values() if q.get("kind") == "current"),
         "hist_days": len(hist["dates"]),
         "quotes": quotes,
         "indices": indices,
@@ -173,12 +213,12 @@ def main():
         "usdils": fx,
         "missing": sorted(set(missing)),
         "errors": errors,
-        "sources": ["Nasdaq public screener (whole US market)", "Yahoo Finance (indices, ETFs)",
+        "sources": ["Yahoo Finance batch (whole US market, current)", "Nasdaq public screener (universe, last close fallback)", "Yahoo Finance (indices, ETFs)",
                     "Bank of Israel PublicApi"],
     }
     with open("feed/latest.json", "w", encoding="utf-8") as f:
         json.dump(feed, f, ensure_ascii=False, separators=(",", ":"))
-    print(json.dumps({k: feed[k] for k in ("generated_at", "elapsed_s", "session", "n_quotes", "hist_days", "missing", "errors")},
+    print(json.dumps({k: feed[k] for k in ("generated_at", "elapsed_s", "session", "n_quotes", "n_current", "hist_days", "missing", "errors")},
                      ensure_ascii=False))
     if len(quotes) < 3000:
         raise SystemExit("market scan too small")
