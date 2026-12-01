@@ -1,0 +1,32 @@
+name: quotes-feed
+# Market data feed for GEORADAR: every 30 min, Mon-Fri, ~07:00-20:40 New York time
+# (pre-market, regular session, post-market). Output: feed/latest.json on branch "feed"
+# (single force-pushed commit, no history growth). Public market data only.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "7,37 12-23 * * 1-5"
+    - cron: "7,37 0-1 * * 2-6"
+permissions:
+  contents: write
+concurrency:
+  group: feed-publish
+  cancel-in-progress: false
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: collectors/requirements.txt
+      - run: pip install -q -r collectors/requirements.txt
+      - name: Collect quotes
+        run: python collectors/quotes_feed.py
+      - name: Publish to branch "feed"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: collectors/publish_feed.sh feed/latest.json feed/market_hist.json

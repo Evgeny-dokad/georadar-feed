@@ -1,0 +1,27 @@
+name: map-feed
+# Free public layers for the GEORADAR map (USGS, GDACS, NASA EONET, GDELT), every 4 hours.
+# Output: map.json on branch "feed". No Claude usage.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "19 */4 * * *"
+permissions:
+  contents: write
+concurrency:
+  group: feed-publish
+  cancel-in-progress: false
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q "requests>=2.31"
+      - run: python collectors/map_feed.py
+      - name: Publish to branch "feed"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: collectors/publish_feed.sh feed/map.json
