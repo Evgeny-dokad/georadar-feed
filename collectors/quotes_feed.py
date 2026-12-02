@@ -101,21 +101,21 @@ def usdils():
     return fx
 
 
-def yahoo_batch(symbols):
+def yahoo_batch(symbols, chunk=400):
     """Last daily bar for every symbol (today's bar is live-updating, delayed) in chunks."""
     out = {}
     ysym = {s: s.replace("/", "-").replace("^", "-P") for s in symbols}
     rev = {v: k for k, v in ysym.items()}
     ys = list(rev)
-    for i in range(0, len(ys), 400):
-        chunk = ys[i:i + 400]
+    for i in range(0, len(ys), chunk):
+        part = ys[i:i + chunk]
         try:
-            df = yf.download(chunk, period="5d", interval="1d", progress=False, group_by="ticker",
+            df = yf.download(part, period="5d", interval="1d", progress=False, group_by="ticker",
                              threads=True, auto_adjust=False)
         except Exception as e:  # noqa: BLE001
             errors.append(f"yahoo batch {i}: {type(e).__name__}")
             continue
-        for y in chunk:
+        for y in part:
             try:
                 d = df[y][["Close", "Volume"]].dropna()
                 if len(d) < 2:
@@ -164,6 +164,12 @@ def main():
     quotes = {}
     # 1) Current prices: Yahoo daily bars in batches (today's bar updates during the session).
     yq = yahoo_batch([r[0] for r in scan if r[1] is not None])
+    # Second pass for listed operating companies Yahoo skipped in the big batch (rate limits).
+    retry = [r[0] for r in scan if r[0] not in yq and r[1] is not None and (r[5] or 0) >= 5e7
+             and not any(c in r[0] for c in "^/.")]
+    if retry:
+        time.sleep(20)
+        yq.update(yahoo_batch(retry, chunk=50))
     for sym, price, chg_pct, chg, vol, mcap, sector, industry, exch in scan:
         y = yq.get(sym)
         if y:

@@ -1,21 +1,27 @@
 name: quotes-feed
-# Market data feed for GEORADAR: every 30 min, Mon-Fri, ~07:00-20:40 New York time
-# (pre-market, regular session, post-market). Output: feed/latest.json on branch "feed"
-# (single force-pushed commit, no history growth). Public market data only.
+# Whole-US-market feed for GEORADAR. GitHub's schedule is unreliable (runs get dropped), so each
+# started run keeps collecting every ~15 min until 20:05 New York time (max ~5h40m per run);
+# several schedule entries give redundancy. Output: branch "feed" (latest.json, market_hist.json).
+# Public market data only: no personal ticker lists.
 on:
   workflow_dispatch:
   schedule:
-    - cron: "7,37 12-23 * * 1-5"
-    - cron: "7,37 0-1 * * 2-6"
+    - cron: "3 12 * * 1-5"
+    - cron: "33 13 * * 1-5"
+    - cron: "3 15 * * 1-5"
+    - cron: "3 17 * * 1-5"
+    - cron: "3 19 * * 1-5"
+    - cron: "3 21 * * 1-5"
+    - cron: "33 23 * * 1-5"
 permissions:
   contents: write
 concurrency:
-  group: feed-publish
+  group: quotes-loop
   cancel-in-progress: false
 jobs:
   feed:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,9 +30,20 @@ jobs:
           cache: pip
           cache-dependency-path: collectors/requirements.txt
       - run: pip install -q -r collectors/requirements.txt
-      - name: Collect quotes
-        run: python collectors/quotes_feed.py
-      - name: Publish to branch "feed"
+      - name: Collect and publish in a loop until the post-market ends
         env:
           GH_TOKEN: ${{ github.token }}
-        run: collectors/publish_feed.sh feed/latest.json feed/market_hist.json
+        run: |
+          stop=$(( $(date +%s) + 340*60 ))
+          while :; do
+            t0=$(date +%s)
+            python collectors/quotes_feed.py || echo "collect failed"
+            collectors/publish_feed.sh feed/latest.json feed/market_hist.json || echo "publish failed"
+            hm=$(TZ=America/New_York date +%H%M); dow=$(TZ=America/New_York date +%u)
+            [ "$dow" -ge 6 ] && break
+            [ $((10#$hm)) -ge 2005 ] && break
+            [ $((10#$hm)) -lt 400 ] && break
+            left=$(( 900 - ($(date +%s) - t0) )); [ $left -lt 60 ] && left=60
+            [ $(( $(date +%s) + left + 600 )) -gt $stop ] && break
+            sleep $left
+          done
