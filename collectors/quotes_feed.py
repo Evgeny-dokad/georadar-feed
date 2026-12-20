@@ -1,0 +1,234 @@
+"""GEORADAR quotes feed.
+
+Collects market data from free sources and writes feed/latest.json:
+  - every listed US stock (~7,000, whole market, no personal ticker lists): last price,
+    change, volume, market cap from the Nasdaq public screener (delayed); relative volume
+    from a rolling 30-day history kept in market_hist.json;
+  - indices, sector ETFs (1d and 5d change);
+  - USD/ILS: Bank of Israel official rate + Yahoo market rate.
+
+No personal data (quantities, prices paid) is ever read or written here.
+Every value carries its source and timestamp; anything missing is listed in "missing".
+"""
+import json
+import os
+import time
+from datetime import datetime, timezone
+
+import requests
+import yfinance as yf
+from zoneinfo import ZoneInfo
+
+import market_scan
+
+INDICES = {
+    "Nasdaq": "^IXIC", "S&P 500": "^GSPC", "VIX": "^VIX", "US10Y": "^TNX",
+    "DXY": "DX-Y.NYB", "Gold": "GC=F", "Brent": "BZ=F", "SOX": "^SOX",
+}
+ETFS = ["QTUM", "UFO", "ITA", "SOXX", "IGV", "CIBR", "BOTZ", "URA", "REMX",
+        "XLK", "XLE", "XLF", "XLI", "XLV", "XLY", "XLU", "XLRE", "XBI",
+        "IWM", "EIS", "EWT", "FXI", "GDX"]
+
+NOW = datetime.now(timezone.utc)
+missing, errors = [], []
+
+
+def iso(ts):
+    if not ts:
+        return None
+    return datetime.fromtimestamp(int(ts), timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def rnd(x, n=4):
+    try:
+        return None if x is None else round(float(x), n)
+    except (TypeError, ValueError):
+        return None
+
+
+def batch_changes(symbols):
+    """1d and 5d % change from daily closes (one batch request)."""
+    out = {}
+    try:
+        df = yf.download(symbols, period="10d", interval="1d", progress=False,
+                         auto_adjust=False, group_by="ticker", threads=True)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"yahoo batch: {type(e).__name__}")
+        return out
+    for s in symbols:
+        try:
+            c = df[s]["Close"].dropna()
+            if len(c) < 2:
+                missing.append(s)
+                continue
+            last = float(c.iloc[-1])
+            row = {"v": round(last, 4),
+                   "chg": round((last / float(c.iloc[-2]) - 1) * 100, 3),
+                   "date": str(c.index[-1].date())}
+            if len(c) >= 6:
+                row["chg5"] = round((last / float(c.iloc[-6]) - 1) * 100, 3)
+            out[s] = row
+        except Exception:  # noqa: BLE001
+            missing.append(s)
+    return out
+
+
+def usdils():
+    fx = {}
+    try:
+        r = requests.get("https://boi.org.il/PublicApi/GetExchangeRates", timeout=15)
+        for x in r.json().get("exchangeRates", []):
+            if x.get("key") == "USD":
+                fx["boi"] = {"price": x.get("currentExchangeRate"),
+                             "chg_pct": x.get("currentChange"),
+                             "ts": x.get("lastUpdate"),
+                             "src": "Bank of Israel (שער יציג)",
+                             "url": "https://www.boi.org.il/en/economic-roles/financial-markets/exchange-rates/"}
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"boi: {type(e).__name__}")
+    try:
+        i = yf.Ticker("ILS=X").info
+        if i.get("regularMarketPrice"):
+            fx["market"] = {"price": rnd(i["regularMarketPrice"]),
+                            "chg_pct": rnd(i.get("regularMarketChangePercent"), 3),
+                            "ts": iso(i.get("regularMarketTime")),
+                            "src": "Yahoo Finance (ILS=X)",
+                            "url": "https://finance.yahoo.com/quote/ILS=X"}
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"yahoo ILS=X: {type(e).__name__}")
+    if not fx:
+        missing.append("USDILS")
+    return fx
+
+
+def yahoo_batch(symbols, chunk=400):
+    """Last daily bar for every symbol (today's bar is live-updating, delayed) in chunks."""
+    out = {}
+    ysym = {s: s.replace("/", "-").replace("^", "-P") for s in symbols}
+    rev = {v: k for k, v in ysym.items()}
+    ys = list(rev)
+    for i in range(0, len(ys), chunk):
+        part = ys[i:i + chunk]
+        try:
+            df = yf.download(part, period="5d", interval="1d", progress=False, group_by="ticker",
+                             threads=True, auto_adjust=False)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"yahoo batch {i}: {type(e).__name__}")
+            continue
+        for y in part:
+            try:
+                d = df[y][["Close", "Volume"]].dropna()
+                if len(d) < 2:
+                    continue
+                last, prev = float(d["Close"].iloc[-1]), float(d["Close"].iloc[-2])
+                out[rev[y]] = {"price": round(last, 4), "prev_close": round(prev, 4),
+                               "chg": round(last - prev, 4), "chg_pct": round((last / prev - 1) * 100, 3),
+                               "volume": float(d["Volume"].iloc[-1]), "date": str(d.index[-1].date())}
+            except Exception:  # noqa: BLE001
+                pass
+    return out
+
+
+def session_ny():
+    ny = NOW.astimezone(ZoneInfo("America/New_York"))
+    if ny.weekday() >= 5:
+        return "closed", ny
+    hm = ny.hour * 60 + ny.minute
+    if 240 <= hm < 570:
+        return "pre", ny
+    if 570 <= hm < 960:
+        return "regular", ny
+    if 960 <= hm < 1200:
+        return "post", ny
+    return "closed", ny
+
+
+def load_hist():
+    repo = os.environ.get("GITHUB_REPOSITORY", "Evgeny-dokad/georadar-feed")
+    try:
+        r = requests.get(f"https://raw.githubusercontent.com/{repo}/feed/market_hist.json", timeout=30)
+        if r.status_code == 200:
+            return r.json()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"hist load: {type(e).__name__}")
+    return {"dates": [], "v": {}, "c": {}}
+
+
+def main():
+    t0 = time.time()
+    os.makedirs("feed", exist_ok=True)
+    sess, ny = session_ny()
+    scan = market_scan.scan()
+    ts = NOW.isoformat().replace("+00:00", "Z")
+    hist = load_hist()
+    quotes = {}
+    # 1) Current prices: Yahoo daily bars in batches (today's bar updates during the session).
+    yq = yahoo_batch([r[0] for r in scan if r[1] is not None])
+    # Second pass for listed operating companies Yahoo skipped in the big batch (rate limits).
+    retry = [r[0] for r in scan if r[0] not in yq and r[1] is not None and (r[5] or 0) >= 5e7
+             and not any(c in r[0] for c in "^/.")]
+    if retry:
+        time.sleep(20)
+        yq.update(yahoo_batch(retry, chunk=50))
+    for sym, price, chg_pct, chg, vol, mcap, sector, industry, exch in scan:
+        y = yq.get(sym)
+        if y:
+            q = {"t": sym, "price": y["price"], "chg": y["chg"], "chg_pct": y["chg_pct"], "volume": y["volume"],
+                 "prev_close": y["prev_close"], "mcap": mcap, "bar_date": y["date"], "ts": ts,
+                 "kind": "current" if y["date"] == ny.date().isoformat() else "close",
+                 "session": sess, "src": "Yahoo Finance (batch, delayed)",
+                 "url": f"https://finance.yahoo.com/quote/{sym}"}
+        elif price is not None:
+            q = {"t": sym, "price": price, "chg": chg, "chg_pct": chg_pct, "volume": vol, "mcap": mcap,
+                 "ts": ts, "kind": "close", "session": sess,
+                 "src": "Nasdaq screener (last close, not intraday)",
+                 "url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}"}
+        else:
+            continue
+        vs = [v for v in hist["v"].get(sym, []) if v]
+        if q["volume"] and len(vs) >= 10:
+            q["rvol"] = round(q["volume"] / (sum(vs) / len(vs)), 2)
+            q["rvol_days"] = len(vs)
+        quotes[sym] = q
+    # Daily close history: written once per trading day after the close.
+    day = ny.date().isoformat()
+    if sess in ("post", "closed") and ny.weekday() < 5 and ny.hour >= 16 and day not in hist["dates"] and len(quotes) > 3000:
+        hist["dates"] = (hist["dates"] + [day])[-30:]
+        n = len(hist["dates"])
+        for sym, q in quotes.items():
+            hist["v"][sym] = ([*hist["v"].get(sym, [])] + [q["volume"]])[-n:]
+            hist["c"][sym] = ([*hist["c"].get(sym, [])] + [q["price"]])[-n:]  # after close: price = session close
+        with open("feed/market_hist.json", "w") as f:
+            json.dump(hist, f, separators=(",", ":"))
+    idx_raw = batch_changes(list(INDICES.values()))
+    indices = {k: {**idx_raw[s], "symbol": s} for k, s in INDICES.items() if s in idx_raw}
+    etfs = batch_changes(ETFS)
+    fx = usdils()
+    feed = {
+        "v": 2,
+        "generated_at": ts,
+        "elapsed_s": round(time.time() - t0, 1),
+        "session": sess,
+        "delay_note": "Delayed, not real-time. kind=current: today's Yahoo bar (~15 min delay + run interval); kind=close: last session close.",
+        "n_quotes": len(quotes),
+        "n_current": sum(1 for q in quotes.values() if q.get("kind") == "current"),
+        "hist_days": len(hist["dates"]),
+        "quotes": quotes,
+        "indices": indices,
+        "etfs": etfs,
+        "usdils": fx,
+        "missing": sorted(set(missing)),
+        "errors": errors,
+        "sources": ["Yahoo Finance batch (whole US market, current)", "Nasdaq public screener (universe, last close fallback)", "Yahoo Finance (indices, ETFs)",
+                    "Bank of Israel PublicApi"],
+    }
+    with open("feed/latest.json", "w", encoding="utf-8") as f:
+        json.dump(feed, f, ensure_ascii=False, separators=(",", ":"))
+    print(json.dumps({k: feed[k] for k in ("generated_at", "elapsed_s", "session", "n_quotes", "n_current", "hist_days", "missing", "errors")},
+                     ensure_ascii=False))
+    if len(quotes) < 3000:
+        raise SystemExit("market scan too small")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,49 @@
+name: quotes-feed
+# Whole-US-market feed for GEORADAR. GitHub's schedule is unreliable (runs get dropped), so each
+# started run keeps collecting every ~15 min until 20:05 New York time (max ~5h40m per run);
+# several schedule entries give redundancy. Output: branch "feed" (latest.json, market_hist.json).
+# Public market data only: no personal ticker lists.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "3 12 * * 1-5"
+    - cron: "33 13 * * 1-5"
+    - cron: "3 15 * * 1-5"
+    - cron: "3 17 * * 1-5"
+    - cron: "3 19 * * 1-5"
+    - cron: "3 21 * * 1-5"
+    - cron: "33 23 * * 1-5"
+permissions:
+  contents: write
+concurrency:
+  group: quotes-loop
+  cancel-in-progress: false
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: collectors/requirements.txt
+      - run: pip install -q -r collectors/requirements.txt
+      - name: Collect and publish in a loop until the post-market ends
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          stop=$(( $(date +%s) + 340*60 ))
+          while :; do
+            t0=$(date +%s)
+            python collectors/quotes_feed.py || echo "collect failed"
+            collectors/publish_feed.sh feed/latest.json feed/market_hist.json || echo "publish failed"
+            hm=$(TZ=America/New_York date +%H%M); dow=$(TZ=America/New_York date +%u)
+            [ "$dow" -ge 6 ] && break
+            [ $((10#$hm)) -ge 2005 ] && break
+            [ $((10#$hm)) -lt 400 ] && break
+            left=$(( 900 - ($(date +%s) - t0) )); [ $left -lt 60 ] && left=60
+            [ $(( $(date +%s) + left + 600 )) -gt $stop ] && break
+            sleep $left
+          done
