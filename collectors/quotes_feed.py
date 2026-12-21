@@ -159,13 +159,15 @@ def main():
     os.makedirs("feed", exist_ok=True)
     sess, ny = session_ny()
     scan = market_scan.scan()
+    errors.extend(market_scan.notes)
+    listed_only = {r[0] for r in scan if r[1] is None and market_scan.source.startswith("Nasdaq Trader")}
     ts = NOW.isoformat().replace("+00:00", "Z")
     hist = load_hist()
     quotes = {}
     # 1) Current prices: Yahoo daily bars in batches (today's bar updates during the session).
-    yq = yahoo_batch([r[0] for r in scan if r[1] is not None])
+    yq = yahoo_batch([r[0] for r in scan if r[1] is not None or r[0] in listed_only])
     # Second pass for listed operating companies Yahoo skipped in the big batch (rate limits).
-    retry = [r[0] for r in scan if r[0] not in yq and r[1] is not None and (r[5] or 0) >= 5e7
+    retry = [r[0] for r in scan if r[0] not in yq and (r[0] in listed_only or (r[1] is not None and (r[5] or 0) >= 5e7))
              and not any(c in r[0] for c in "^/.")]
     if retry:
         time.sleep(20)
@@ -219,7 +221,7 @@ def main():
         "usdils": fx,
         "missing": sorted(set(missing)),
         "errors": errors,
-        "sources": ["Yahoo Finance batch (whole US market, current)", "Nasdaq public screener (universe, last close fallback)", "Yahoo Finance (indices, ETFs)",
+        "sources": ["Yahoo Finance batch (whole US market, current)", f"{market_scan.source} (universe)", "Yahoo Finance (indices, ETFs)",
                     "Bank of Israel PublicApi"],
     }
     with open("feed/latest.json", "w", encoding="utf-8") as f:
