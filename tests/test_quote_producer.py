@@ -1,0 +1,70 @@
+import contextlib
+from datetime import datetime, timezone
+import importlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "collectors"))
+# Test only the collector logic using fabricated rows, never request network.
+with patch.dict(sys.modules, {"yfinance": types.ModuleType("yfinance"), "requests": types.ModuleType("requests")}):
+    q = importlib.import_module("quotes_feed")
+
+DAY="2026-12-22"
+START=datetime(2026,12,22,15,0,tzinfo=timezone.utc)
+RECEIPT="2026-12-22T15:03:00Z"
+FINISH="2026-12-22T15:05:00Z"
+
+class ProducerTest(unittest.TestCase):
+    def run_fixture(self,count=3002,bar=DAY,now=START,history=None,past_last=0):
+        rows=[[f"X{i}",10,1,1,100,None,"","","TEST"] for i in range(3002)]
+        result={f"X{i}":{"price":10,"chg":1,"chg_pct":10,"volume":100,"prev_close":9,"date":bar if i<count-past_last else "2026-12-21","received_at":RECEIPT} for i in range(count)}
+        with tempfile.TemporaryDirectory() as d:
+            old=os.getcwd()
+            os.chdir(d)
+            try:
+                with patch.object(q,"NOW",now), patch.object(q,"utcnow",return_value=FINISH),patch.object(q,"errors",[]),patch.object(q,"missing",[]),patch.object(q.market_scan,"scan",return_value=rows),patch.object(q.market_scan,"notes",[]),patch.object(q,"yahoo_batch",return_value=result),patch.object(q,"batch_changes",return_value={}),patch.object(q,"usdils",return_value={}),patch.object(q,"load_hist",return_value=history),patch.object(q.time,"sleep",return_value=None),contextlib.redirect_stdout(io.StringIO()):
+                    try:q.main()
+                    except SystemExit:pass
+                return {x.name:json.loads(x.read_text()) for x in Path("feed").glob("*.json")}
+            finally:os.chdir(old)
+    def test_real_bar_date_and_receipt_separate(self):
+        r=self.run_fixture()
+        x=r["latest.json"]
+        self.assertEqual(x["generated_at"],FINISH)
+        self.assertEqual(x["started_at"],START.isoformat().replace("+00:00","Z"))
+        self.assertEqual(x["quotes"]["X0"]["received_at"],RECEIPT)
+        self.assertEqual(x["quotes"]["X0"]["source_at"],DAY)
+        self.assertEqual(x["quotes"]["X0"]["source_at_kind"],"bar_date")
+        self.assertIn("not real-time",x["delay_note"])
+        self.assertTrue(r["status.json"]["collect_ok"])
+        self.assertEqual(r["status.json"]["generated_at"],x["generated_at"])
+    def test_old_daily_bars_regular_rejected(self):
+        r=self.run_fixture(bar="2026-12-21")
+        self.assertNotIn("latest.json",r)
+        self.assertFalse(r["status.json"]["collect_ok"])
+        self.assertEqual(r["status.json"]["status"],"collect-failed")
+    def test_future_daily_bar_rejected(self):
+        r=self.run_fixture(bar="2026-12-23")
+        self.assertNotIn("latest.json",r)
+        self.assertFalse(r["status.json"]["collect_ok"])
+    def test_insufficient_current_session_coverage_rejected(self):
+        r=self.run_fixture(count=3000,past_last=3)
+        self.assertNotIn("latest.json",r)
+        self.assertIn("collect-failed",r["status.json"]["status"])
+    def test_unreadable_history_never_replaced_even_post(self):
+        r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=None)
+        self.assertNotIn("market_hist.json",r)
+    def test_history_only_copies_today_observed_bar(self):
+        h={"dates":["2026-12-21"],"v":{"X3001":[111]},"c":{"X3001":[11]}}
+        r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=h,past_last=1)
+        self.assertEqual(r["market_hist.json"]["dates"],["2026-12-21",DAY])
+        self.assertEqual(r["market_hist.json"]["c"]["X3001"],[11])
+
+if __name__ == "__main__":unittest.main()
