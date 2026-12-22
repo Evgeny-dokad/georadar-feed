@@ -11,16 +11,18 @@ No personal data (quantities, prices paid) is ever read or written here.
 Every value carries its source and timestamp; anything missing is listed in "missing".
 """
 import hashlib
+import math
 import json
 import os
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import requests
 import yfinance as yf
 from zoneinfo import ZoneInfo
 
 import market_scan
+from publish_feed import history_dates
 
 INDICES = {
     "Nasdaq": "^IXIC", "S&P 500": "^GSPC", "VIX": "^VIX", "US10Y": "^TNX",
@@ -32,6 +34,10 @@ ETFS = ["QTUM", "UFO", "ITA", "SOXX", "IGV", "CIBR", "BOTZ", "URA", "REMX",
 
 NOW = datetime.now(timezone.utc)
 missing, errors = [], []
+
+
+def utcnow():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def iso(ts):
@@ -64,6 +70,7 @@ def batch_changes(symbols):
                 continue
             last = float(c.iloc[-1])
             row = {"v": round(last, 4),
+                   "received_at": utcnow(), "source_at": str(c.index[-1].date()), "source_at_kind": "bar_date",
                    "chg": round((last / float(c.iloc[-2]) - 1) * 100, 3),
                    "date": str(c.index[-1].date())}
             if len(c) >= 6:
@@ -82,7 +89,7 @@ def usdils():
             if x.get("key") == "USD":
                 fx["boi"] = {"price": x.get("currentExchangeRate"),
                              "chg_pct": x.get("currentChange"),
-                             "ts": x.get("lastUpdate"),
+                             "ts": x.get("lastUpdate"), "received_at": utcnow(), "source_at": x.get("lastUpdate"),
                              "src": "Bank of Israel (שער יציג)",
                              "url": "https://www.boi.org.il/en/economic-roles/financial-markets/exchange-rates/"}
     except Exception as e:  # noqa: BLE001
@@ -92,7 +99,7 @@ def usdils():
         if i.get("regularMarketPrice"):
             fx["market"] = {"price": rnd(i["regularMarketPrice"]),
                             "chg_pct": rnd(i.get("regularMarketChangePercent"), 3),
-                            "ts": iso(i.get("regularMarketTime")),
+                            "ts": iso(i.get("regularMarketTime")), "source_at": iso(i.get("regularMarketTime")), "received_at": utcnow(),
                             "src": "Yahoo Finance (ILS=X)",
                             "url": "https://finance.yahoo.com/quote/ILS=X"}
     except Exception as e:  # noqa: BLE001
@@ -123,6 +130,7 @@ def yahoo_batch(symbols, chunk=400):
                     time.sleep(10)
         if df is None:
             continue
+        receipt = utcnow()
         for y in part:
             try:
                 d = df[y][["Close", "Volume"]].dropna()
@@ -131,7 +139,7 @@ def yahoo_batch(symbols, chunk=400):
                 last, prev = float(d["Close"].iloc[-1]), float(d["Close"].iloc[-2])
                 out[rev[y]] = {"price": round(last, 4), "prev_close": round(prev, 4),
                                "chg": round(last - prev, 4), "chg_pct": round((last / prev - 1) * 100, 3),
-                               "volume": float(d["Volume"].iloc[-1]), "date": str(d.index[-1].date())}
+                               "volume": float(d["Volume"].iloc[-1]), "date": str(d.index[-1].date()), "received_at": receipt}
             except Exception:  # noqa: BLE001
                 pass
     return out
@@ -156,10 +164,13 @@ def load_hist():
     try:
         r = requests.get(f"https://raw.githubusercontent.com/{repo}/feed/market_hist.json", timeout=30)
         if r.status_code == 200:
-            return r.json()
+            h = r.json()
+            history_dates(h)
+            return h
+        errors.append(f"hist load: HTTP {r.status_code}")
     except Exception as e:  # noqa: BLE001
         errors.append(f"hist load: {type(e).__name__}")
-    return {"dates": [], "v": {}, "c": {}}
+    return None  # Do not replace a previously published history after unavailable input.
 
 
 def main():
@@ -167,6 +178,7 @@ def main():
     os.makedirs("feed", exist_ok=True)
     sess, ny = session_ny()
     scan = market_scan.scan()
+    scan_received_at = utcnow()
     errors.extend(market_scan.notes)
     listed_only = {r[0] for r in scan if r[1] is None and market_scan.source.startswith("Nasdaq Trader")}
     ts = NOW.isoformat().replace("+00:00", "Z")
@@ -183,48 +195,66 @@ def main():
     for sym, price, chg_pct, chg, vol, mcap, sector, industry, exch in scan:
         y = yq.get(sym)
         if y:
+            try:
+                if date.fromisoformat(y["date"]) > ny.date():
+                    errors.append("yahoo source date: future bar")
+                    continue
+            except (ValueError, TypeError):
+                errors.append("yahoo source date: malformed bar")
+                continue
             q = {"t": sym, "price": y["price"], "chg": y["chg"], "chg_pct": y["chg_pct"], "volume": y["volume"],
                  "prev_close": y["prev_close"], "mcap": mcap, "bar_date": y["date"], "ts": ts,
-                 "received_at": ts, "source_at": y["date"], "source_at_kind": "bar_date",
+                 "received_at": y["received_at"], "source_at": y["date"], "source_at_kind": "bar_date",
                  "kind": "current" if y["date"] == ny.date().isoformat() else "close",
                  "session": sess, "src": "Yahoo Finance (batch, delayed)",
                  "url": f"https://finance.yahoo.com/quote/{sym}"}
         elif price is not None:
             q = {"t": sym, "price": price, "chg": chg, "chg_pct": chg_pct, "volume": vol, "mcap": mcap,
-                 "ts": ts, "received_at": ts, "source_at": None, "source_at_kind": "unknown",
+                 "ts": ts, "received_at": scan_received_at, "source_at": None, "source_at_kind": "unknown",
                  "kind": "close", "session": sess,
                  "src": "Nasdaq screener (last close, not intraday)",
                  "url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}"}
         else:
             continue
-        vs = [v for v in hist["v"].get(sym, []) if v]
+        if type(q["price"]) not in (int, float) or not math.isfinite(q["price"]) or q["price"] <= 0:
+            continue
+        vs = [v for v in (hist or {}).get("v", {}).get(sym, []) if isinstance(v, (int, float)) and math.isfinite(v) and v > 0]
         if q["volume"] and len(vs) >= 10:
             q["rvol"] = round(q["volume"] / (sum(vs) / len(vs)), 2)
             q["rvol_days"] = len(vs)
         quotes[sym] = q
-    # Daily close history: written once per trading day after the close.
     day = ny.date().isoformat()
-    if sess in ("post", "closed") and ny.weekday() < 5 and ny.hour >= 16 and day not in hist["dates"] and len(quotes) > 3000:
+    expected = sum(1 for r in scan if r[1] is not None or r[0] in listed_only)
+    threshold = max(3000, (expected * 8 + 9) // 10)
+    current = sum(q.get("source_at_kind") == "bar_date" and q.get("source_at") == day for q in quotes.values())
+    # In the regular session, a large yesterday-only payload must not replace a good release.
+    ok = len(quotes) >= threshold and (sess != "regular" or current >= 3000)
+    if not ok:
+        errors.append("collect-failed: incomplete coverage or old daily bars")
+    if ok and hist is not None and sess in ("post", "closed") and ny.weekday() < 5 and (ny.hour * 60 + ny.minute) >= 16 * 60 + 20 and day not in hist["dates"] and current >= 3000:
         hist["dates"] = (hist["dates"] + [day])[-30:]
         n = len(hist["dates"])
         for sym, q in quotes.items():
+            if q.get("source_at_kind") != "bar_date" or q.get("source_at") != day:
+                continue
             hist["v"][sym] = ([*hist["v"].get(sym, [])] + [q["volume"]])[-n:]
-            hist["c"][sym] = ([*hist["c"].get(sym, [])] + [q["price"]])[-n:]  # after close: price = session close
+            hist["c"][sym] = ([*hist["c"].get(sym, [])] + [q["price"]])[-n:]
         with open("feed/market_hist.json", "w") as f:
             json.dump(hist, f, separators=(",", ":"))
     idx_raw = batch_changes(list(INDICES.values()))
     indices = {k: {**idx_raw[s], "symbol": s} for k, s in INDICES.items() if s in idx_raw}
     etfs = batch_changes(ETFS)
     fx = usdils()
+    finished = utcnow()
     feed = {
         "v": 2,
-        "generated_at": ts,
+        "generated_at": finished, "started_at": ts,
         "elapsed_s": round(time.time() - t0, 1),
         "session": sess,
         "delay_note": "Delayed, not real-time. kind=current: today's Yahoo bar (~15 min delay + run interval); kind=close: last session close.",
         "n_quotes": len(quotes),
         "n_current": sum(1 for q in quotes.values() if q.get("kind") == "current"),
-        "hist_days": len(hist["dates"]),
+        "hist_days": len((hist or {}).get("dates", [])),
         "quotes": quotes,
         "indices": indices,
         "etfs": etfs,
@@ -236,18 +266,17 @@ def main():
     }
     n_yahoo = sum(1 for q in quotes.values() if q.get("source_at_kind") == "bar_date")
     diag = {"yahoo_quotes": n_yahoo, "nasdaq_fallback_quotes": len(quotes) - n_yahoo,
-            "universe_source": market_scan.source, "universe_rows": len(scan),
+            "universe_source": market_scan.source, "universe_rows": len(scan), "eligible": expected, "min_coverage": threshold, "current_bar_count": current,
             "errors_by_source": {k: sum(1 for e in errors if e.startswith(k)) for k in ("yahoo", "boi", "nasdaq", "symbol", "hist")}}
-    ok = len(quotes) >= 3000
     degraded = (not ok) or bool(errors) or (sess == "regular" and feed["n_current"] == 0) or n_yahoo < 0.5 * max(len(quotes), 1)
-    feed["received_at"] = ts
-    feed["status"] = "ok" if not degraded else "degraded"
+    feed["received_at"] = finished
+    feed["status"] = "collect-failed" if not ok else ("degraded" if degraded else "ok")
     feed["diagnostics"] = diag
-    feed["release"] = {"id": ts + "-" + os.environ.get("GITHUB_RUN_ID", "local"),
+    feed["release"] = {"id": finished + "-" + os.environ.get("GITHUB_RUN_ID", "local"),
                        "digest": hashlib.sha256(json.dumps(quotes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
     run_url = (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
                if os.environ.get("GITHUB_RUN_ID") else None)
-    status = {"v": 1, "status": feed["status"], "collect_ok": ok, "generated_at": ts, "n_quotes": len(quotes),
+    status = {"v": 1, "status": feed["status"], "collect_ok": ok, "publish_ok": True, "generated_at": finished, "n_quotes": len(quotes),
               "errors": errors, "diagnostics": diag, "run_url": run_url}
     with open("feed/status.json", "w", encoding="utf-8") as f:
         json.dump(status, f, ensure_ascii=False, separators=(",", ":"))

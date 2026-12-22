@@ -5,6 +5,11 @@ name: quotes-feed
 # Public market data only: no personal ticker lists.
 on:
   workflow_dispatch:
+    inputs:
+      reserve:
+        description: Skip redundant collection for backup scheduler
+        type: boolean
+        default: false
   schedule:
     - cron: "3 12 * * 1-5"
     - cron: "33 13 * * 1-5"
@@ -15,11 +20,32 @@ on:
     - cron: "33 23 * * 1-5"
 permissions:
   contents: write
-concurrency:
-  group: quotes-loop
-  cancel-in-progress: false
+  actions: read
 jobs:
+  reserve_gate:
+    permissions:
+      actions: read
+      contents: read
+    if: ${{ inputs.reserve == true }}
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          proceed=$(python3 collectors/reserve_guard.py preflight)
+          echo "proceed=$proceed" >> "$GITHUB_OUTPUT"
   feed:
+    needs: reserve_gate
+    if: ${{ always() && !cancelled() && (inputs.reserve != true || (needs.reserve_gate.result == 'success' && needs.reserve_gate.outputs.proceed == 'true')) }}
+    concurrency:
+      group: quotes-loop
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -30,19 +56,59 @@ jobs:
           cache: pip
           cache-dependency-path: collectors/requirements.txt
       - run: pip install -q -r collectors/requirements.txt
+      - name: Install optional Drive adapter dependencies
+        if: ${{ vars.DRIVE_DELIVERY_ENABLED == 'true' }}
+        run: pip install -q google-auth google-api-python-client
       - name: Collect and publish in a loop until the post-market ends
         env:
           GH_TOKEN: ${{ github.token }}
+          RESERVE: ${{ inputs.reserve || false }}
+          DRIVE_DELIVERY_ENABLED: ${{ vars.DRIVE_DELIVERY_ENABLED || 'false' }}
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          DRIVE_LATEST_FILE_ID: ${{ secrets.DRIVE_LATEST_FILE_ID }}
+          DRIVE_STATUS_FILE_ID: ${{ secrets.DRIVE_STATUS_FILE_ID }}
         run: |
           stop=$(( $(date +%s) + 340*60 ))
           fail=0
+          # Recheck after obtaining the same quotes-loop job lock. queue:max prevents
+          # reserve requests from replacing pending primary jobs.
+          if [ "$RESERVE" = "true" ]; then
+            proceed=$(python3 collectors/reserve_guard.py reserve) || exit $?
+            if [ "$proceed" != "true" ]; then exit 0; fi
+          else
+            delay=$(python3 collectors/reserve_guard.py primary)
+            if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
+          fi
           while :; do
+            hm=$(TZ=America/New_York date +%H%M); dow=$(TZ=America/New_York date +%u)
+            if [ "$dow" -ge 6 ] || [ $((10#$hm)) -lt 400 ] || [ $((10#$hm)) -ge 2005 ]; then break; fi
             t0=$(date +%s)
             # Failures are no longer hidden: status.json (published) records them and the job ends red.
+            # No stale local output from an earlier loop may be republished on error.
+            rm -f feed/latest.json feed/market_hist.json feed/status.json
             rc=0; python collectors/quotes_feed.py || rc=$?
+            if [ $rc -ne 0 ] || [ ! -f feed/status.json ] || [ ! -f feed/latest.json ]; then
+              rm -f feed/latest.json feed/market_hist.json
+              # Keep detailed collector error if it is definitely a failed status.
+              if ! python3 -c 'import json; assert json.load(open("feed/status.json"))["collect_ok"] is False' 2>/dev/null; then
+                python3 collectors/status_failure.py collect-failed
+              fi
+              rc=1
+            fi
             if [ $rc -ne 0 ]; then echo "::warning::collect failed rc=$rc"; fail=1; else fail=0; fi
-            prc=0; collectors/publish_feed.sh feed/latest.json feed/market_hist.json feed/status.json || prc=$?
-            if [ $prc -ne 0 ]; then echo "::warning::publish failed rc=$prc"; fail=1; fi
+            snapshot=$(mktemp -d)
+            prc=0; PUBLISHED_SNAPSHOT_DIR="$snapshot" collectors/publish_feed.sh feed/latest.json feed/market_hist.json feed/status.json || prc=$?
+            if [ $prc -ne 0 ]; then
+              echo "::warning::publish failed rc=$prc"; fail=1
+              # Best effort: if transport recovers, publish failure status only.
+              # If unavailable, Actions red and stale/no-run detection remain authoritative.
+              python3 collectors/status_failure.py publish-failed
+              collectors/publish_feed.sh feed/status.json || true
+            elif [ "$DRIVE_DELIVERY_ENABLED" = "true" ]; then
+              # Only the actually published/verified snapshot, while inside quotes-loop.
+              python collectors/drive_delivery.py --snapshot-dir "$snapshot" || { echo "::warning::Drive delivery failed"; fail=1; }
+            fi
+            rm -rf "$snapshot"
             hm=$(TZ=America/New_York date +%H%M); dow=$(TZ=America/New_York date +%u)
             [ "$dow" -ge 6 ] && break
             [ $((10#$hm)) -ge 2005 ] && break
