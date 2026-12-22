@@ -20,11 +20,32 @@ on:
     - cron: "33 23 * * 1-5"
 permissions:
   contents: write
-concurrency:
-  group: quotes-loop
-  cancel-in-progress: false
+  actions: read
 jobs:
+  reserve_gate:
+    if: ${{ inputs.reserve == true }}
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Fail closed on API errors; do not enter the shared queue when another run is active.
+          active=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/quotes-feed.yml/runs?per_page=100" --jq '.workflow_runs[] | select(.status != "completed") | .id')
+          if printf '%s\n' "$active" | grep -v -x "$GITHUB_RUN_ID" | grep -q '[0-9]'; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          fi
   feed:
+    needs: reserve_gate
+    if: ${{ always() && !cancelled() && (inputs.reserve != true || (needs.reserve_gate.result == 'success' && needs.reserve_gate.outputs.proceed == 'true')) }}
+    concurrency:
+      group: quotes-loop
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
