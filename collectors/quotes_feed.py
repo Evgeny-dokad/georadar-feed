@@ -10,6 +10,7 @@ Collects market data from free sources and writes feed/latest.json:
 No personal data (quantities, prices paid) is ever read or written here.
 Every value carries its source and timestamp; anything missing is listed in "missing".
 """
+import hashlib
 import json
 import os
 import time
@@ -109,11 +110,18 @@ def yahoo_batch(symbols, chunk=400):
     ys = list(rev)
     for i in range(0, len(ys), chunk):
         part = ys[i:i + chunk]
-        try:
-            df = yf.download(part, period="5d", interval="1d", progress=False, group_by="ticker",
-                             threads=True, auto_adjust=False)
-        except Exception as e:  # noqa: BLE001
-            errors.append(f"yahoo batch {i}: {type(e).__name__}")
+        df = None
+        for attempt in range(2):  # bounded retry with backoff; failures stay visible in "errors"
+            try:
+                df = yf.download(part, period="5d", interval="1d", progress=False, group_by="ticker",
+                                 threads=True, auto_adjust=False)
+                break
+            except Exception as e:  # noqa: BLE001
+                if attempt == 1:
+                    errors.append(f"yahoo batch {i}: {type(e).__name__}")
+                else:
+                    time.sleep(10)
+        if df is None:
             continue
         for y in part:
             try:
@@ -177,12 +185,14 @@ def main():
         if y:
             q = {"t": sym, "price": y["price"], "chg": y["chg"], "chg_pct": y["chg_pct"], "volume": y["volume"],
                  "prev_close": y["prev_close"], "mcap": mcap, "bar_date": y["date"], "ts": ts,
+                 "received_at": ts, "source_at": y["date"], "source_at_kind": "bar_date",
                  "kind": "current" if y["date"] == ny.date().isoformat() else "close",
                  "session": sess, "src": "Yahoo Finance (batch, delayed)",
                  "url": f"https://finance.yahoo.com/quote/{sym}"}
         elif price is not None:
             q = {"t": sym, "price": price, "chg": chg, "chg_pct": chg_pct, "volume": vol, "mcap": mcap,
-                 "ts": ts, "kind": "close", "session": sess,
+                 "ts": ts, "received_at": ts, "source_at": None, "source_at_kind": "unknown",
+                 "kind": "close", "session": sess,
                  "src": "Nasdaq screener (last close, not intraday)",
                  "url": f"https://www.nasdaq.com/market-activity/stocks/{sym.lower()}"}
         else:
@@ -224,12 +234,31 @@ def main():
         "sources": ["Yahoo Finance batch (whole US market, current)", f"{market_scan.source} (universe)", "Yahoo Finance (indices, ETFs)",
                     "Bank of Israel PublicApi"],
     }
+    n_yahoo = sum(1 for q in quotes.values() if q.get("source_at_kind") == "bar_date")
+    diag = {"yahoo_quotes": n_yahoo, "nasdaq_fallback_quotes": len(quotes) - n_yahoo,
+            "universe_source": market_scan.source, "universe_rows": len(scan),
+            "errors_by_source": {k: sum(1 for e in errors if e.startswith(k)) for k in ("yahoo", "boi", "nasdaq", "symbol", "hist")}}
+    ok = len(quotes) >= 3000
+    degraded = (not ok) or bool(errors) or (sess == "regular" and feed["n_current"] == 0) or n_yahoo < 0.5 * max(len(quotes), 1)
+    feed["received_at"] = ts
+    feed["status"] = "ok" if not degraded else "degraded"
+    feed["diagnostics"] = diag
+    feed["release"] = {"id": ts + "-" + os.environ.get("GITHUB_RUN_ID", "local"),
+                       "digest": hashlib.sha256(json.dumps(quotes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()}
+    run_url = (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+               if os.environ.get("GITHUB_RUN_ID") else None)
+    status = {"v": 1, "status": feed["status"], "collect_ok": ok, "generated_at": ts, "n_quotes": len(quotes),
+              "errors": errors, "diagnostics": diag, "run_url": run_url}
+    with open("feed/status.json", "w", encoding="utf-8") as f:
+        json.dump(status, f, ensure_ascii=False, separators=(",", ":"))
+    if not ok:
+        # Never replace the last good latest.json with a truncated one: only status.json is published.
+        print(json.dumps(status, ensure_ascii=False))
+        raise SystemExit("market scan too small")
     with open("feed/latest.json", "w", encoding="utf-8") as f:
         json.dump(feed, f, ensure_ascii=False, separators=(",", ":"))
-    print(json.dumps({k: feed[k] for k in ("generated_at", "elapsed_s", "session", "n_quotes", "n_current", "hist_days", "missing", "errors")},
+    print(json.dumps({k: feed[k] for k in ("generated_at", "elapsed_s", "session", "n_quotes", "n_current", "hist_days", "missing", "errors", "status")},
                      ensure_ascii=False))
-    if len(quotes) < 3000:
-        raise SystemExit("market scan too small")
 
 
 if __name__ == "__main__":
