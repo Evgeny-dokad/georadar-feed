@@ -10,10 +10,13 @@ set -euo pipefail
 REPO_URL="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
 for attempt in 1 2 3 4; do
   rm -rf /tmp/pub /tmp/old && mkdir /tmp/pub
-  lease=""
   if git clone -q --depth 1 -b feed "$REPO_URL" /tmp/old 2>/dev/null; then
-    cp /tmp/old/*.json /tmp/pub/ 2>/dev/null || true
+    cp /tmp/old/*.json /tmp/pub/
     lease="--force-with-lease=feed:$(git -C /tmp/old rev-parse HEAD)"
+  else
+    echo "Cannot read existing feed; refusing unsafe publication" >&2
+    sleep $((attempt * 5))
+    continue
   fi
   changed=0
   for f in "$@"; do
@@ -30,7 +33,7 @@ for attempt in 1 2 3 4; do
   cd /tmp/pub && git init -q -b feed
   git config user.name "georadar-feed"; git config user.email "georadar-feed@users.noreply.github.com"
   git add -A && git commit -q -m "feed $(date -u +%Y-%m-%dT%H:%MZ)"
-  if git push -q $lease -f "$REPO_URL" feed 2>/tmp/push.err; then echo "published (attempt $attempt)"; exit 0; fi
+  if git push -q "$lease" "$REPO_URL" feed 2>/tmp/push.err; then echo "published (attempt $attempt)"; exit 0; fi
   cat /tmp/push.err >&2; cd - >/dev/null; sleep $((attempt * 5))
 done
 echo "publish failed after retries" >&2; exit 1
