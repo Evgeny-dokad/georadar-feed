@@ -5,6 +5,11 @@ name: quotes-feed
 # Public market data only: no personal ticker lists.
 on:
   workflow_dispatch:
+    inputs:
+      reserve:
+        description: Skip redundant collection for backup scheduler
+        type: boolean
+        default: false
   schedule:
     - cron: "3 12 * * 1-5"
     - cron: "33 13 * * 1-5"
@@ -33,9 +38,46 @@ jobs:
       - name: Collect and publish in a loop until the post-market ends
         env:
           GH_TOKEN: ${{ github.token }}
+          RESERVE: ${{ inputs.reserve || false }}
         run: |
           stop=$(( $(date +%s) + 340*60 ))
           fail=0
+          if [ "$RESERVE" = "true" ]; then
+            # Check after acquiring the existing quotes-loop concurrency slot.
+            # A reserve request must never collect outside the session window.
+            hm=$(TZ=America/New_York date +%H%M); dow=$(TZ=America/New_York date +%u)
+            if [ "$dow" -ge 6 ] || [ $((10#$hm)) -lt 400 ] || [ $((10#$hm)) -ge 2005 ]; then
+              echo "Reserve skipped: outside collection window"; exit 0
+            fi
+            if python - <<'PY'
+          import json, os, subprocess, tempfile
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+          try:
+              with tempfile.TemporaryDirectory() as d:
+                  url = "https://x-access-token:" + os.environ["GH_TOKEN"] + "@github.com/" + os.environ["GITHUB_REPOSITORY"] + ".git"
+                  subprocess.run(["git", "clone", "-q", "--depth", "1", "-b", "feed", url, d], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                  with open(d + "/latest.json") as f:
+                      latest = json.load(f)
+                  with open(d + "/status.json") as f:
+                      status = json.load(f)
+              now = datetime.now(timezone.utc)
+              stamp = datetime.fromisoformat(latest["generated_at"].replace("Z", "+00:00"))
+              day = now.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+              fresh = (0 <= (now-stamp).total_seconds() <= 900 and
+                       status.get("collect_ok") is True and
+                       status.get("generated_at") == latest["generated_at"] and
+                       latest.get("n_quotes", 0) >= 3000 and
+                       latest.get("n_current", 0) >= 3000 and
+                       sum(q.get("source_at") == day for q in latest["quotes"].values()) >= 3000)
+          except Exception:
+              fresh = False
+          raise SystemExit(0 if fresh else 1)
+          PY
+            then
+              echo "Reserve skipped: recent successful publication"; exit 0
+            fi
+          fi
           while :; do
             t0=$(date +%s)
             # Failures are no longer hidden: status.json (published) records them and the job ends red.
