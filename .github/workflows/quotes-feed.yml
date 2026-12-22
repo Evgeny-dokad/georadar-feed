@@ -35,10 +35,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           stop=$(( $(date +%s) + 340*60 ))
+          fail=0
           while :; do
             t0=$(date +%s)
-            python collectors/quotes_feed.py || echo "collect failed"
-            collectors/publish_feed.sh feed/latest.json feed/market_hist.json || echo "publish failed"
+            # Failures are no longer hidden: status.json (published) records them and the job ends red.
+            rc=0; python collectors/quotes_feed.py || rc=$?
+            if [ $rc -ne 0 ]; then echo "::warning::collect failed rc=$rc"; fail=1; else fail=0; fi
+            prc=0; collectors/publish_feed.sh feed/latest.json feed/market_hist.json feed/status.json || prc=$?
+            if [ $prc -ne 0 ]; then echo "::warning::publish failed rc=$prc"; fail=1; fi
             hm=$(TZ=America/New_York date +%H%M); dow=$(TZ=America/New_York date +%u)
             [ "$dow" -ge 6 ] && break
             [ $((10#$hm)) -ge 2005 ] && break
@@ -47,3 +51,5 @@ jobs:
             [ $(( $(date +%s) + left + 600 )) -gt $stop ] && break
             sleep $left
           done
+          # Last iteration decides: a recovered loop ends green, a still-failing one ends red (GitHub failure mail).
+          exit $fail
