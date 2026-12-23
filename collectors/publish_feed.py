@@ -109,14 +109,129 @@ def history_dates(obj):
     return days
 
 
+def verified_history_dates(obj):
+    """Only aligned source-bar dates count. Legacy arrays remain read-only."""
+    h = obj.get("verified")
+    if h is None:
+        return []
+    if not isinstance(h, dict) or h.get("source_at_kind") != "bar_date" or h.get("legacy_unverified") is not True:
+        raise Rejected("invalid verified history provenance")
+    days = h.get("dates")
+    if not isinstance(days, list) or len(days) > 30 or not all(type(d) is str for d in days) or days != sorted(set(days)):
+        raise Rejected("invalid verified history dates")
+    for d in days:
+        try:
+            if date.fromisoformat(d).isoformat() != d:
+                raise Rejected("invalid verified history date")
+        except ValueError:
+            raise Rejected("invalid verified history date")
+    v, c = h.get("v"), h.get("c")
+    if not isinstance(v, dict) or not isinstance(c, dict) or set(v) != set(c):
+        raise Rejected("invalid verified history series")
+    for sym in v:
+        if not isinstance(v[sym], list) or not isinstance(c[sym], list) or len(v[sym]) != len(days) or len(c[sym]) != len(days):
+            raise Rejected("unaligned verified history series")
+        for vol, close in zip(v[sym], c[sym]):
+            if vol is not None and (type(vol) not in (int,float) or not math.isfinite(vol) or vol < 0):
+                raise Rejected("invalid verified historical volume")
+            if close is not None and (type(close) not in (int,float) or not math.isfinite(close) or close <= 0):
+                raise Rejected("invalid verified historical price")
+            if (vol is None) != (close is None):
+                raise Rejected("incomplete verified history bar")
+    return days
+
+
+def verified_source_bar(sym, q, day):
+    if not isinstance(q, dict):
+        return None
+    p, vol = q.get("price"), q.get("volume")
+    if (q.get("t") != sym or q.get("source_at_kind") != "bar_date" or q.get("source_at") != day or
+            q.get("bar_date") != day or q.get("kind") != "current" or
+            q.get("src") != "Yahoo Finance (batch, delayed)" or q.get("url") != f"https://finance.yahoo.com/quote/{sym}" or
+            type(p) not in (int,float) or not math.isfinite(p) or p <= 0 or
+            type(vol) not in (int,float) or not math.isfinite(vol) or vol < 0):
+        return None
+    return vol, p
+
+
+def append_verified_day(obj, day, quotes, min_rows=1):
+    days = verified_history_dates(obj)
+    if days and day <= days[-1]:
+        return False
+    old = obj.get("verified") or {"source_at_kind":"bar_date","legacy_unverified":True,"dates":[],"v":{},"c":{}}
+    dated = {sym:bar for sym,q in quotes.items() if (bar:=verified_source_bar(sym,q,day)) is not None}
+    if len(dated) < min_rows:
+        return False
+    nd = (days + [day])[-30:]
+    v, c = {}, {}
+    for sym in sorted(set(old["v"]) | set(dated)):
+        vol, close = dated.get(sym, (None,None))
+        v[sym] = (old["v"].get(sym,[None]*len(days)) + [vol])[-len(nd):]
+        c[sym] = (old["c"].get(sym,[None]*len(days)) + [close])[-len(nd):]
+    candidate = {**obj,"verified":{"source_at_kind":"bar_date","legacy_unverified":True,"dates":nd,"v":v,"c":c}}
+    verified_history_dates(candidate)
+    obj["verified"] = candidate["verified"]
+    return True
+
+
 def validate_history(new, old):
-    """Safe guard/rollback baseline: no historical change is accepted."""
     history_dates(new)
-    if old is None:
-        raise Rejected("history writes paused pending aligned source dates")
-    history_dates(old)
-    if new != old:
-        raise Rejected("history writes paused pending aligned source dates")
+    if old is not None:
+        history_dates(old)
+    nd = verified_history_dates(new)
+    od = verified_history_dates(old) if old is not None else []
+    if old is not None and {k:v for k,v in old.items() if k != "verified"} != {k:v for k,v in new.items() if k != "verified"}:
+        raise Rejected("legacy history cannot be modified")
+    if "verified" not in new:
+        # No writer may fabricate a legacy date or downgrade an aligned series.
+        if old is None or new != old:
+            raise Rejected("verified history downgrade or legacy update")
+        return
+    if not nd or (od and nd[-1] < od[-1]) or nd != sorted(set(od + nd))[-30:]:
+        raise Rejected("verified history regresses")
+    if old is not None and od:
+        prev, nxt = old["verified"], new["verified"]
+        if not set(prev["v"]) <= set(nxt["v"]):
+            raise Rejected("verified history would lose existing series")
+        for d in set(od) & set(nd):
+            p, n = od.index(d), nd.index(d)
+            for key in ("v","c"):
+                if any(nxt[key][sym][n] != series[p] for sym,series in prev[key].items()):
+                    raise Rejected("verified history would revise an existing date")
+                if any(series[n] is not None for sym,series in nxt[key].items() if sym not in prev[key]):
+                    raise Rejected("verified history would backfill without evidence")
+        if nd == od and new != old:
+            raise Rejected("conflicting verified history at same date")
+
+
+def validate_verified_release(new, old, latest, min_rows=3000):
+    if "verified" not in new:
+        return
+    nd = verified_history_dates(new)
+    od = verified_history_dates(old) if old is not None else []
+    added = sorted(set(nd) - set(od))
+    if not added:
+        return
+    if added != nd[-1:]:
+        raise Rejected("verified history can only append one latest date")
+    new_day = added[0]
+    from zoneinfo import ZoneInfo
+    ny = timestamp(latest.get("generated_at")).astimezone(ZoneInfo("America/New_York"))
+    if new_day != ny.date().isoformat() or ny.weekday() >= 5 or ny.hour*60+ny.minute < 16*60+20 or latest.get("session") not in ("post","closed"):
+        raise Rejected("history date is not the completed source-day snapshot")
+    h = new["verified"]
+    good = 0
+    for sym, q in latest.get("quotes",{}).items():
+        bar = verified_source_bar(sym,q,new_day)
+        if bar is None:
+            continue
+        vol,p = bar
+        if sym not in h["v"] or h["v"][sym][-1] != vol or h["c"][sym][-1] != p:
+            raise Rejected("observed source-date bar missing or changed")
+        good += 1
+    count = sum(series[-1] is not None for series in h["c"].values())
+    if good < min_rows or count != good:
+        raise Rejected("verified history does not match observed source-day bars")
 
 
 def choose_update(old_dir, inputs):
@@ -158,6 +273,7 @@ def choose_update(old_dir, inputs):
         if latest is None:
             raise Rejected("history cannot publish without complete quote release")
         validate_history(history, old.get("market_hist.json"))
+        validate_verified_release(history, old.get("market_hist.json"), latest)
     if "map.json" in selected:
         new_map = new["map.json"]
         t = timestamp(new_map.get("generated_at"))

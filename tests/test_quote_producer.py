@@ -61,22 +61,22 @@ class ProducerTest(unittest.TestCase):
     def test_unreadable_history_never_replaced_even_post(self):
         r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=None)
         self.assertNotIn("market_hist.json",r)
-    def test_history_guard_retains_archival_data(self):
+    def test_history_keeps_legacy_and_appends_only_source_day(self):
         h={"dates":["2026-12-21"],"v":{"X3001":[111]},"c":{"X3001":[11]}}
         original=json.loads(json.dumps(h))
         r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=h,past_last=1)
-        self.assertNotIn("market_hist.json",r)
-        self.assertEqual(h,original)
+        out=r["market_hist.json"]
+        self.assertEqual({k:v for k,v in out.items() if k!="verified"},original)
+        verified=out["verified"]
+        self.assertEqual(verified["dates"],[DAY])
+        self.assertNotIn("X3001",verified["c"])
+        self.assertEqual(len(verified["c"]),3001)
         self.assertEqual(r["latest.json"]["hist_days"],1)
         self.assertTrue(r["latest.json"]["legacy_hist_unverified"])
-        self.assertIsNone(r["latest.json"]["verified_hist_days"])
-        self.assertEqual(r["latest.json"]["history_update"],"paused_legacy_unverified")
-        # Rolling back a future verified writer to this guard preserves both namespaces.
-        h["verified"]={"dates":[DAY],"v":{"X0":[100]},"c":{"X0":[10]}}
-        original=json.loads(json.dumps(h))
-        r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=h)
-        self.assertNotIn("market_hist.json",r)
-        self.assertEqual(h,original)
+        self.assertEqual(r["latest.json"]["verified_hist_days"],1)
+        self.assertEqual(r["latest.json"]["history_update"],"appended_source_day")
+        again=self.run_fixture(now=datetime(2026,12,22,21,40,tzinfo=timezone.utc),history=out)
+        self.assertNotIn("market_hist.json",again)
 
     def test_silent_unpriced_eligible_symbols_reported(self):
         r=self.run_fixture(count=3000,listed_only=True)
