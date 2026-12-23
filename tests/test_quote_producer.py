@@ -22,14 +22,14 @@ RECEIPT="2026-12-22T15:03:00Z"
 FINISH="2026-12-22T15:05:00Z"
 
 class ProducerTest(unittest.TestCase):
-    def run_fixture(self,count=3002,bar=DAY,now=START,history=None,past_last=0):
-        rows=[[f"X{i}",10,1,1,100,None,"","","TEST"] for i in range(3002)]
+    def run_fixture(self,count=3002,bar=DAY,now=START,history=None,past_last=0,listed_only=False):
+        rows=[[f"X{i}",None if listed_only else 10,1,1,100,None,"","","TEST"] for i in range(3002)]
         result={f"X{i}":{"price":10,"chg":1,"chg_pct":10,"volume":100,"prev_close":9,"date":bar if i<count-past_last else "2026-12-21","received_at":RECEIPT} for i in range(count)}
         with tempfile.TemporaryDirectory() as d:
             old=os.getcwd()
             os.chdir(d)
             try:
-                with patch.object(q,"NOW",now), patch.object(q,"utcnow",return_value=FINISH),patch.object(q,"errors",[]),patch.object(q,"missing",[]),patch.object(q.market_scan,"scan",return_value=rows),patch.object(q.market_scan,"notes",[]),patch.object(q,"yahoo_batch",return_value=result),patch.object(q,"batch_changes",return_value={}),patch.object(q,"usdils",return_value={}),patch.object(q,"load_hist",return_value=history),patch.object(q.time,"sleep",return_value=None),contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(q,"NOW",now), patch.object(q,"utcnow",return_value=FINISH),patch.object(q,"errors",[]),patch.object(q,"missing",[]),patch.object(q.market_scan,"scan",return_value=rows),patch.object(q.market_scan,"notes",[]),patch.object(q.market_scan,"source","Nasdaq Trader symbol directory" if listed_only else "Nasdaq"),patch.object(q,"yahoo_batch",return_value=result),patch.object(q,"batch_changes",return_value={}),patch.object(q,"usdils",return_value={}),patch.object(q,"load_hist",return_value=history),patch.object(q.time,"sleep",return_value=None),contextlib.redirect_stdout(io.StringIO()):
                     try:q.main()
                     except SystemExit:pass
                 return {x.name:json.loads(x.read_text()) for x in Path("feed").glob("*.json")}
@@ -61,10 +61,37 @@ class ProducerTest(unittest.TestCase):
     def test_unreadable_history_never_replaced_even_post(self):
         r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=None)
         self.assertNotIn("market_hist.json",r)
-    def test_history_only_copies_today_observed_bar(self):
+    def test_history_guard_retains_archival_data(self):
         h={"dates":["2026-12-21"],"v":{"X3001":[111]},"c":{"X3001":[11]}}
+        original=json.loads(json.dumps(h))
         r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=h,past_last=1)
-        self.assertEqual(r["market_hist.json"]["dates"],["2026-12-21",DAY])
-        self.assertEqual(r["market_hist.json"]["c"]["X3001"],[11])
+        self.assertNotIn("market_hist.json",r)
+        self.assertEqual(h,original)
+        self.assertEqual(r["latest.json"]["hist_days"],1)
+        self.assertTrue(r["latest.json"]["legacy_hist_unverified"])
+        self.assertIsNone(r["latest.json"]["verified_hist_days"])
+        self.assertEqual(r["latest.json"]["history_update"],"paused_legacy_unverified")
+        # Rolling back a future verified writer to this guard preserves both namespaces.
+        h["verified"]={"dates":[DAY],"v":{"X0":[100]},"c":{"X0":[10]}}
+        original=json.loads(json.dumps(h))
+        r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=h)
+        self.assertNotIn("market_hist.json",r)
+        self.assertEqual(h,original)
+
+    def test_silent_unpriced_eligible_symbols_reported(self):
+        r=self.run_fixture(count=3000,listed_only=True)
+        x=r["latest.json"]
+        self.assertEqual(x["n_quotes"],3000)
+        self.assertEqual(x["missing"],["X3000","X3001"])
+        self.assertEqual(x["diagnostics"]["eligible"],3002)
+        self.assertEqual(x["status"],"degraded")
+        self.assertTrue(r["status.json"]["collect_ok"])
+
+    def test_raw_rvol_suppressed_even_long_legacy(self):
+        h={"dates":[f"2026-12-{i:02d}" for i in range(1,11)],"v":{"X0":[100]*10},"c":{"X0":[10]*10}}
+        r=self.run_fixture(history=h)
+        self.assertNotIn("rvol",r["latest.json"]["quotes"]["X0"])
+        self.assertNotIn("rvol_days",r["latest.json"]["quotes"]["X0"])
+        self.assertNotIn("market_hist.json",r)
 
 if __name__ == "__main__":unittest.main()

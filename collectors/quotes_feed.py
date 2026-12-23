@@ -218,29 +218,20 @@ def main():
             continue
         if type(q["price"]) not in (int, float) or not math.isfinite(q["price"]) or q["price"] <= 0:
             continue
-        vs = [v for v in (hist or {}).get("v", {}).get(sym, []) if isinstance(v, (int, float)) and math.isfinite(v) and v > 0]
-        if q["volume"] and len(vs) >= 10:
-            q["rvol"] = round(q["volume"] / (sum(vs) / len(vs)), 2)
-            q["rvol_days"] = len(vs)
+        # Legacy history dates are unverified; no provider RVOL from that history.
         quotes[sym] = q
     day = ny.date().isoformat()
-    expected = sum(1 for r in scan if r[1] is not None or r[0] in listed_only)
+    eligible = {r[0] for r in scan if r[1] is not None or r[0] in listed_only}
+    expected = len(eligible)
+    missing.extend(sorted(eligible - quotes.keys()))
     threshold = max(3000, (expected * 8 + 9) // 10)
     current = sum(q.get("source_at_kind") == "bar_date" and q.get("source_at") == day for q in quotes.values())
     # In the regular session, a large yesterday-only payload must not replace a good release.
     ok = len(quotes) >= threshold and (sess != "regular" or current >= 3000)
     if not ok:
         errors.append("collect-failed: incomplete coverage or old daily bars")
-    if ok and hist is not None and sess in ("post", "closed") and ny.weekday() < 5 and (ny.hour * 60 + ny.minute) >= 16 * 60 + 20 and day not in hist["dates"] and current >= 3000:
-        hist["dates"] = (hist["dates"] + [day])[-30:]
-        n = len(hist["dates"])
-        for sym, q in quotes.items():
-            if q.get("source_at_kind") != "bar_date" or q.get("source_at") != day:
-                continue
-            hist["v"][sym] = ([*hist["v"].get(sym, [])] + [q["volume"]])[-n:]
-            hist["c"][sym] = ([*hist["c"].get(sym, [])] + [q["price"]])[-n:]
-        with open("feed/market_hist.json", "w") as f:
-            json.dump(hist, f, separators=(",", ":"))
+    # Preserve legacy history byte-for-byte. Publishing latest/status without a history file
+    # leaves the prior leased history untouched until source-date alignment can be verified.
     idx_raw = batch_changes(list(INDICES.values()))
     indices = {k: {**idx_raw[s], "symbol": s} for k, s in INDICES.items() if s in idx_raw}
     etfs = batch_changes(ETFS)
@@ -255,6 +246,9 @@ def main():
         "n_quotes": len(quotes),
         "n_current": sum(1 for q in quotes.values() if q.get("kind") == "current"),
         "hist_days": len((hist or {}).get("dates", [])),
+        "legacy_hist_unverified": bool(hist and hist.get("dates")),
+        "verified_hist_days": None,
+        "history_update": "paused_legacy_unverified",
         "quotes": quotes,
         "indices": indices,
         "etfs": etfs,
@@ -268,7 +262,7 @@ def main():
     diag = {"yahoo_quotes": n_yahoo, "nasdaq_fallback_quotes": len(quotes) - n_yahoo,
             "universe_source": market_scan.source, "universe_rows": len(scan), "eligible": expected, "min_coverage": threshold, "current_bar_count": current,
             "errors_by_source": {k: sum(1 for e in errors if e.startswith(k)) for k in ("yahoo", "boi", "nasdaq", "symbol", "hist")}}
-    degraded = (not ok) or bool(errors) or (sess == "regular" and feed["n_current"] == 0) or n_yahoo < 0.5 * max(len(quotes), 1)
+    degraded = (not ok) or bool(errors) or bool(missing) or (sess == "regular" and feed["n_current"] == 0) or n_yahoo < 0.5 * max(len(quotes), 1)
     feed["received_at"] = finished
     feed["status"] = "collect-failed" if not ok else ("degraded" if degraded else "ok")
     feed["diagnostics"] = diag
