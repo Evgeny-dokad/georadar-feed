@@ -61,6 +61,32 @@ def validate_quotes(v):
             raise Rejected("invalid quote value")
 
 
+def source_day(q):
+    """A receipt timestamp cannot replace source-day evidence."""
+    if not isinstance(q,dict) or q.get("source_at_kind") != "bar_date":
+        return None
+    d = q.get("source_at")
+    if not isinstance(d,str) or q.get("bar_date") != d:
+        return None
+    try:
+        return d if date.fromisoformat(d).isoformat() == d else None
+    except ValueError:
+        return None
+
+
+def validate_source_day_progress(new, old):
+    # A later receipt does not authorize replacing known dated data by older
+    # data or by a fallback without a source day. Fail closed and retain the
+    # previous atomic release; the caller records publish-failed status.
+    previous, current = old.get("quotes"), new.get("quotes")
+    if not isinstance(previous,dict) or not isinstance(current,dict):
+        return
+    for sym in previous.keys() & current.keys():
+        before, after = source_day(previous[sym]), source_day(current[sym])
+        if before is not None and (after is None or after < before):
+            raise Rejected("quote release would regress an observed source day")
+
+
 def validate_status(v):
     timestamp(v.get("generated_at"))
     if v.get("v") != 1 or type(v.get("collect_ok")) is not bool:
@@ -84,23 +110,13 @@ def history_dates(obj):
 
 
 def validate_history(new, old):
-    nd = history_dates(new)
+    """Safe guard/rollback baseline: no historical change is accepted."""
+    history_dates(new)
     if old is None:
-        return
-    od = history_dates(old)
-    if not od:
-        return
-    if not nd or nd[-1] < od[-1]:
-        raise Rejected("history regresses")
-    expected = sorted(set(od + nd))[-30:]
-    if nd != expected:
-        raise Rejected("history would lose existing dates")
-    for key in ("v", "c"):
-        if not set(old[key]) <= set(new[key]):
-            raise Rejected("history would lose existing series")
-    # Existing history is immutable for the same last date.
-    if nd == od and new != old:
-        raise Rejected("conflicting history at same date")
+        raise Rejected("history writes paused pending aligned source dates")
+    history_dates(old)
+    if new != old:
+        raise Rejected("history writes paused pending aligned source dates")
 
 
 def choose_update(old_dir, inputs):
@@ -125,6 +141,8 @@ def choose_update(old_dir, inputs):
         previous = old.get("latest.json")
         if previous is not None:
             old_at, new_at = timestamp(previous.get("generated_at")), timestamp(latest["generated_at"])
+            if new_at > old_at:
+                validate_source_day_progress(latest, previous)
             if new_at > old_at and isinstance(previous.get("quotes"), dict) and len(latest["quotes"]) * 5 < len(previous["quotes"]) * 4:
                 raise Rejected("quote release loses substantial previous coverage")
             if new_at < old_at:

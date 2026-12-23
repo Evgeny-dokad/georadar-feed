@@ -47,6 +47,7 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(self.pub(f),0);self.assertEqual(self.rev(),rev)
         self.assertEqual(self.get("latest.json")["generated_at"],T2)
         self.assertEqual(self.get("map.json")["synthetic"],1);self.assertTrue(self.get("neighbor.json")["keep"])
+        self.assertEqual(self.get("market_hist.json"),hist(["2026-12-21"]))
     def test_reject_bad_json_and_missing_coverage(self):
         rev=self.rev();f=self.release();f["latest.json"].write_text("bad")
         self.assertEqual(self.pub(f),2);self.assertEqual(self.rev(),rev)
@@ -64,11 +65,32 @@ class PublisherTest(unittest.TestCase):
             self.assertEqual(x.result(),0);self.assertEqual(y.result(),0)
         self.assertEqual(self.get("latest.json")["generated_at"],T2)
         self.assertEqual(self.get("map.json")["synthetic"],2);self.assertTrue(self.get("neighbor.json")["keep"])
+        self.assertEqual(self.get("market_hist.json"),hist(["2026-12-21"]))
     def test_old_quote_transaction_does_not_overwrite_newer_status_or_hist(self):
         f=self.release();self.assertEqual(self.pub(f),0);rev=self.rev()
         f=self.release(T1)
         f["market_hist.json"]=save(self.inp/"market_hist.json",hist(["2026-12-20"]))
         self.assertEqual(self.pub(f),0);self.assertEqual(self.rev(),rev)
+    def test_later_receipt_cannot_regress_known_source_day(self):
+        def release(t, source):
+            latest=payload(t)
+            if source is None:
+                latest["quotes"]["0"].update(source_at_kind="unknown",source_at=None)
+            else:
+                latest["quotes"]["0"].update(source_at_kind="bar_date",source_at=source,bar_date=source)
+            latest["release"]["digest"]=hashlib.sha256(json.dumps(latest["quotes"],sort_keys=True,separators=(",",":")).encode()).hexdigest()
+            return {"latest.json":save(self.inp/"latest.json",latest),"status.json":save(self.inp/"status.json",status(t))}
+        t1="2026-12-22T21:26:30Z";t2="2026-12-23T01:01:40Z"
+        self.assertEqual(self.pub(release(t1,"2026-12-22")),0)
+        rev=self.rev()
+        self.assertEqual(self.pub(release(t2,"2026-12-21")),2);self.assertEqual(self.rev(),rev)
+        self.assertEqual(self.pub(release(t2,None)),2);self.assertEqual(self.rev(),rev)
+        self.assertEqual(self.get("latest.json")["generated_at"],t1)
+        self.assertEqual(self.pub(release(t2,"2026-12-22")),0)
+        t3="2026-12-23T16:00:00Z"
+        self.assertEqual(self.pub(release(t3,"2026-12-23")),0)
+        self.assertEqual(self.get("latest.json")["quotes"]["0"]["source_at"],"2026-12-23")
+
     def test_status_failure_preserves_last_quote(self):
         f={"status.json":save(self.inp/"status.json",status(T2,False))}
         self.assertEqual(self.pub(f),0)
@@ -87,13 +109,20 @@ class PublisherTest(unittest.TestCase):
         with patch.object(p,"git",side_effect=fail):
             self.assertEqual(self.pub(self.release()),1)
         self.assertEqual(self.rev(),rev)
-    def test_history_cannot_lose_previous_dates_or_series(self):
+    def test_history_guard_rejects_any_legacy_or_verified_change(self):
         rev=self.rev();f=self.release()
         f["market_hist.json"]=save(self.inp/"market_hist.json",hist(["2026-12-22"]))
         self.assertEqual(self.pub(f),2);self.assertEqual(self.rev(),rev)
-        f["market_hist.json"]=save(self.inp/"market_hist.json",hist(["2026-12-21","2026-12-22"]))
-        self.assertEqual(self.pub(f),0)
-        self.assertEqual(self.get("market_hist.json")["dates"],["2026-12-21","2026-12-22"])
+        h=hist(["2026-12-21","2026-12-22"])
+        save(f["market_hist.json"],h)
+        self.assertEqual(self.pub(f),2);self.assertEqual(self.rev(),rev)
+        # Explicit rollback: future data remains intact even on an attempted downgrade.
+        future=hist(["2026-12-21"])
+        future["verified"]={"source_at_kind":"bar_date","legacy_unverified":True,"dates":["2026-12-22"],"v":{"X":[100]},"c":{"X":[10]}}
+        with self.assertRaises(p.Rejected):
+            p.validate_history(hist(["2026-12-21"]),future)
+        p.validate_history(future,future)
+
     def test_map_stale_cannot_regress(self):
         m={"map.json":save(self.inp/"map.json",{"generated_at":T2,"synthetic":2})}
         self.assertEqual(self.pub(m),0);rev=self.rev()
