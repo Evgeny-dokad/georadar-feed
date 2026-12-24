@@ -11,6 +11,7 @@ No personal data (quantities, prices paid) is ever read or written here.
 Every value carries its source and timestamp; anything missing is listed in "missing".
 """
 import hashlib
+from collections import Counter
 import math
 import json
 import os
@@ -109,11 +110,24 @@ def usdils():
     return fx
 
 
+def yahoo_prior_session(bar_day):
+    """Previous known US cash trading day, never inferred from receipt time."""
+    for offset in range(1, 13):
+        prior = date.fromordinal(bar_day.toordinal() - offset)
+        # Noon UTC is within the US pre-market/regular calendar window for
+        # both standard and daylight time; it is not an observation timestamp.
+        sess, _ = market_session(datetime(prior.year, prior.month, prior.day, 12, tzinfo=timezone.utc))
+        if sess != "closed":
+            return prior
+    return None
+
+
 def yahoo_batch(symbols, chunk=400):
     """Last daily bar for every symbol (today's bar is live-updating, delayed) in chunks."""
     out = {}
     ysym = {s: s.replace("/", "-").replace("^", "-P") for s in symbols}
     rev = {v: k for k, v in ysym.items()}
+    aliases = Counter(ysym.values())
     ys = list(rev)
     for i in range(0, len(ys), chunk):
         part = ys[i:i + chunk]
@@ -134,12 +148,29 @@ def yahoo_batch(symbols, chunk=400):
         for y in part:
             try:
                 d = df[y][["Close", "Volume"]].dropna()
-                if len(d) < 2:
+                if len(d) < 1:
                     continue
-                last, prev = float(d["Close"].iloc[-1]), float(d["Close"].iloc[-2])
-                out[rev[y]] = {"price": round(last, 4), "prev_close": round(prev, 4),
-                               "chg": round(last - prev, 4), "chg_pct": round((last / prev - 1) * 100, 3),
-                               "volume": float(d["Volume"].iloc[-1]), "date": str(d.index[-1].date()), "received_at": receipt}
+                last = float(d["Close"].iloc[-1])
+                day = d.index[-1].date()
+                if not math.isfinite(last) or last <= 0:
+                    continue
+                prev = prev_day = change = pct = None
+                if len(d) >= 2 and aliases[y] == 1:
+                    try:
+                        prior = d.index[-2].date()
+                        previous_value = float(d["Close"].iloc[-2])
+                        _, day_ny = market_session(datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc))
+                        if (regular_close(day_ny) is not None and prior == yahoo_prior_session(day)
+                            and math.isfinite(previous_value) and round(previous_value, 4) > 0):
+                            raw_change, raw_pct = last - previous_value, (last / previous_value - 1) * 100
+                            if math.isfinite(raw_change) and math.isfinite(raw_pct):
+                                prev, prev_day = round(previous_value, 4), prior.isoformat()
+                                change, pct = round(raw_change, 4), round(raw_pct, 3)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                out[rev[y]] = {"price": round(last, 4), "prev_close": prev,
+                               "prev_close_date": prev_day, "chg": change, "chg_pct": pct,
+                               "volume": float(d["Volume"].iloc[-1]), "date": day.isoformat(), "received_at": receipt}
             except Exception:  # noqa: BLE001
                 pass
     return out
@@ -193,7 +224,8 @@ def main():
                 errors.append("yahoo source date: malformed bar")
                 continue
             q = {"t": sym, "price": y["price"], "chg": y["chg"], "chg_pct": y["chg_pct"], "volume": y["volume"],
-                 "prev_close": y["prev_close"], "mcap": mcap, "bar_date": y["date"], "ts": ts,
+                 "prev_close": y["prev_close"], "prev_close_date": y.get("prev_close_date"),
+                 "mcap": mcap, "bar_date": y["date"], "ts": ts,
                  "received_at": y["received_at"], "source_at": y["date"], "source_at_kind": "bar_date",
                  "kind": "current" if y["date"] == ny.date().isoformat() else "close",
                  "session": sess, "src": "Yahoo Finance (batch, delayed)",
