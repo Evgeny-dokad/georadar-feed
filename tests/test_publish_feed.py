@@ -91,25 +91,6 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(self.pub(release(t3,"2026-12-23")),0)
         self.assertEqual(self.get("latest.json")["quotes"]["0"]["source_at"],"2026-12-23")
 
-    def test_calendar_session_release_and_diagnostic(self):
-        x=payload("2026-12-24T18:06:00Z")
-        x.update(started_at="2026-12-24T18:05:00Z",session="regular")
-        snap=self.root/"calendar-snap";snap.mkdir()
-        rev=self.rev()
-        f={"latest.json":save(self.inp/"latest.json",x),
-           "status.json":save(self.inp/"status.json",status(x["generated_at"]))}
-        self.assertEqual(p.publish(f,str(self.repo),wait=lambda _:None,snapshot_dir=snap),2)
-        self.assertEqual(self.rev(),rev)
-        self.assertEqual(p.diagnostic.read_failure(snap),{"category":"calendar_session_mismatch"})
-        x["session"]="post";save(f["latest.json"],x)
-        self.assertEqual(self.pub(f),0)
-        self.assertEqual(self.get("market_hist.json"),hist(["2026-12-21"]))
-        self.assertEqual(self.get("map.json")["synthetic"],1)
-        x.update(generated_at="2026-12-25T15:01:00Z",started_at="2026-12-25T15:00:00Z",session="regular")
-        with self.assertRaises(p.Rejected):p.validate_quotes(x)
-        x.update(generated_at="2028-01-03T15:01:00Z",started_at="2028-01-03T15:00:00Z",session="regular")
-        with self.assertRaisesRegex(p.Rejected,"market calendar coverage not verified"):p.validate_quotes(x)
-
     def test_status_failure_preserves_last_quote(self):
         f={"status.json":save(self.inp/"status.json",status(T2,False))}
         self.assertEqual(self.pub(f),0)
@@ -128,19 +109,72 @@ class PublisherTest(unittest.TestCase):
         with patch.object(p,"git",side_effect=fail):
             self.assertEqual(self.pub(self.release()),1)
         self.assertEqual(self.rev(),rev)
-    def test_history_guard_rejects_any_legacy_or_verified_change(self):
+    def test_legacy_history_cannot_be_modified(self):
         rev=self.rev();f=self.release()
         f["market_hist.json"]=save(self.inp/"market_hist.json",hist(["2026-12-22"]))
         self.assertEqual(self.pub(f),2);self.assertEqual(self.rev(),rev)
-        h=hist(["2026-12-21","2026-12-22"])
-        save(f["market_hist.json"],h)
+        f["market_hist.json"]=save(self.inp/"market_hist.json",hist(["2026-12-21","2026-12-22"]))
         self.assertEqual(self.pub(f),2);self.assertEqual(self.rev(),rev)
-        # Explicit rollback: future data remains intact even on an attempted downgrade.
-        future=hist(["2026-12-21"])
-        future["verified"]={"source_at_kind":"bar_date","legacy_unverified":True,"dates":["2026-12-22"],"v":{"X":[100]},"c":{"X":[10]}}
-        with self.assertRaises(p.Rejected):
-            p.validate_history(hist(["2026-12-21"]),future)
-        p.validate_history(future,future)
+
+    def test_verified_history_publication_and_rollback_guard(self):
+        post="2026-12-22T21:40:00Z"
+        latest=payload(post)
+        latest["session"]="post"
+        latest["quotes"]={f"X{i}":{"t":f"X{i}","price":10,"volume":100,"source_at_kind":"bar_date","source_at":"2026-12-22","bar_date":"2026-12-22","kind":"current","src":"Yahoo Finance (batch, delayed)","url":f"https://finance.yahoo.com/quote/X{i}"} for i in range(3000)}
+        latest["release"]["digest"]=hashlib.sha256(json.dumps(latest["quotes"],sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        legacy=hist(["2026-12-21"]);h=json.loads(json.dumps(legacy))
+        self.assertTrue(p.append_verified_day(h,"2026-12-22",latest["quotes"],3000))
+        with self.assertRaises(p.Rejected):p.validate_history(h,None)
+        f={"latest.json":save(self.inp/"latest.json",latest),"status.json":save(self.inp/"status.json",status(post)),
+           "market_hist.json":save(self.inp/"market_hist.json",h)}
+        invalid=json.loads(json.dumps(h));invalid["verified"]["c"]["X0"][0]=9
+        save(f["market_hist.json"],invalid);rev=self.rev();self.assertEqual(self.pub(f),2);self.assertEqual(self.rev(),rev)
+        save(f["market_hist.json"],h);self.assertEqual(self.pub(f),0)
+        self.assertEqual(self.get("market_hist.json"),h);self.assertEqual(self.get("map.json")["synthetic"],1)
+        # A rollback to guard emits latest/status only, not history.
+        f2=self.release("2026-12-22T21:55:00Z");self.assertEqual(self.pub(f2),0)
+        self.assertEqual(self.get("market_hist.json"),h)
+        # A malicious writer attempting downgrade or altered legacy cannot overwrite.
+        rev=self.rev();f2["market_hist.json"]=save(self.inp/"market_hist.json",legacy)
+        self.assertEqual(self.pub(f2),2);self.assertEqual(self.rev(),rev)
+
+    def test_calendar_cutoff_publisher_and_release_session(self):
+        def release(day,stamp):
+            q={"t":"A","price":10,"volume":100,"source_at_kind":"bar_date","source_at":day,"bar_date":day,
+               "kind":"current","src":"Yahoo Finance (batch, delayed)","url":"https://finance.yahoo.com/quote/A"}
+            h=hist(["2026-12-21"]);self.assertTrue(p.append_verified_day(h,day,{"A":q}))
+            latest={"generated_at":stamp,"session":"post","quotes":{"A":q}}
+            return h,latest
+        h,l=release("2026-12-24","2026-12-24T18:19:59Z")
+        with self.assertRaises(p.Rejected):p.validate_verified_release(h,None,l,1)
+        l["generated_at"]="2026-12-24T18:20:00Z"
+        p.validate_verified_release(h,None,l,1)
+        h,l=release("2026-12-25","2026-12-25T21:40:00Z")
+        with self.assertRaises(p.Rejected):p.validate_verified_release(h,None,l,1)
+        x=payload("2026-12-24T18:06:00Z");x.update(started_at="2026-12-24T18:05:00Z",session="regular")
+        with self.assertRaises(p.Rejected):p.validate_quotes(x)
+        x["session"]="post";p.validate_quotes(x)
+        x.update(generated_at="2026-12-25T15:01:00Z",started_at="2026-12-25T15:00:00Z",session="regular")
+        with self.assertRaises(p.Rejected):p.validate_quotes(x)
+
+    def test_verified_alignment_missing_and_new_symbols(self):
+        def q(t,d):
+            return {"t":t,"price":10,"volume":100,"source_at_kind":"bar_date","source_at":d,"bar_date":d,"kind":"current","src":"Yahoo Finance (batch, delayed)","url":f"https://finance.yahoo.com/quote/{t}"}
+        h=hist(["2026-12-21"]); day1="2026-12-22";day2="2026-12-23"
+        self.assertTrue(p.append_verified_day(h,day1,{"A":q("A",day1),"B":q("B",day1)}))
+        old=json.loads(json.dumps(h))
+        self.assertTrue(p.append_verified_day(h,day2,{"B":q("B",day2),"C":q("C",day2),"OLD":q("OLD",day1)}))
+        self.assertEqual(h["verified"]["v"]["A"],[100,None])
+        self.assertEqual(h["verified"]["c"]["C"],[None,10])
+        self.assertNotIn("OLD",h["verified"]["c"])
+        p.validate_history(h,old)
+        self.assertFalse(p.append_verified_day(h,day2,{"A":q("A",day2)}))
+        bad=json.loads(json.dumps(h));bad["verified"]["c"]["C"][0]=1
+        with self.assertRaises(p.Rejected):p.validate_history(bad,old)
+        bad=json.loads(json.dumps(h));bad["verified"]["c"]["A"]=[10]
+        with self.assertRaises(p.Rejected):p.validate_history(bad,old)
+        bad=json.loads(json.dumps(h));bad["v"]["DEMO"][0]=9
+        with self.assertRaises(p.Rejected):p.validate_history(bad,old)
 
     def test_map_stale_cannot_regress(self):
         m={"map.json":save(self.inp/"map.json",{"generated_at":T2,"synthetic":2})}

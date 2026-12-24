@@ -21,8 +21,8 @@ import requests
 import yfinance as yf
 
 import market_scan
-from market_calendar import session as market_session, regular_close
-from publish_feed import history_dates
+from market_calendar import session as market_session, history_window, regular_close
+from publish_feed import history_dates, verified_history_dates, append_verified_day
 
 INDICES = {
     "Nasdaq": "^IXIC", "S&P 500": "^GSPC", "VIX": "^VIX", "US10Y": "^TNX",
@@ -148,6 +148,7 @@ def yahoo_batch(symbols, chunk=400):
 def session_ny():
     return market_session(NOW)
 
+
 def load_hist():
     repo = os.environ.get("GITHUB_REPOSITORY", "Evgeny-dokad/georadar-feed")
     try:
@@ -155,6 +156,7 @@ def load_hist():
         if r.status_code == 200:
             h = r.json()
             history_dates(h)
+            verified_history_dates(h)
             return h
         errors.append(f"hist load: HTTP {r.status_code}")
     except Exception as e:  # noqa: BLE001
@@ -220,8 +222,17 @@ def main():
     ok = len(quotes) >= threshold and (sess != "regular" or current >= 3000)
     if not ok:
         errors.append("collect-failed: incomplete coverage or old daily bars")
-    # Preserve legacy history byte-for-byte. Publishing latest/status without a history file
-    # leaves the prior leased history untouched until source-date alignment can be verified.
+    # Legacy dates remain immutable; add only aligned source-day observations.
+    hd = verified_history_dates(hist) if hist is not None else []
+    history_update = "no_history_source" if hist is None else "unchanged"
+    if ok and hist is not None and sess in ("post","closed") and history_window(ny) and (not hd or day>hd[-1]) and current>=3000:
+        if append_verified_day(hist,day,quotes,min_rows=3000):
+            with open("feed/market_hist.json","w") as f:
+                json.dump(hist,f,separators=(",",":"),allow_nan=False)
+            history_update = "appended_source_day"
+        else:
+            errors.append("hist coverage: insufficient aligned paired daily bars")
+            history_update = "incomplete"
     idx_raw = batch_changes(list(INDICES.values()))
     indices = {k: {**idx_raw[s], "symbol": s} for k, s in INDICES.items() if s in idx_raw}
     etfs = batch_changes(ETFS)
@@ -237,8 +248,8 @@ def main():
         "n_current": sum(1 for q in quotes.values() if q.get("kind") == "current"),
         "hist_days": len((hist or {}).get("dates", [])),
         "legacy_hist_unverified": bool(hist and hist.get("dates")),
-        "verified_hist_days": None,
-        "history_update": "paused_legacy_unverified",
+        "verified_hist_days": len(verified_history_dates(hist)) if hist is not None else None,
+        "history_update": history_update,
         "quotes": quotes,
         "indices": indices,
         "etfs": etfs,
