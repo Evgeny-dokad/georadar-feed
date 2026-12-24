@@ -70,6 +70,9 @@ jobs:
         run: |
           stop=$(( $(date +%s) + 340*60 ))
           fail=0
+          # Same calendar as producer/publisher; preserve cron and concurrency.
+          calendar_open=$(python3 collectors/market_calendar.py)
+          if [ "$calendar_open" != "true" ]; then exit 0; fi
           # Recheck after obtaining the same quotes-loop job lock. queue:max prevents
           # reserve requests from replacing pending primary jobs.
           if [ "$RESERVE" = "true" ]; then
@@ -80,6 +83,8 @@ jobs:
             if [ "$delay" -gt 0 ]; then sleep "$delay"; fi
           fi
           while :; do
+            calendar_open=$(python3 collectors/market_calendar.py)
+            if [ "$calendar_open" != "true" ]; then break; fi
             hm=$(TZ=America/New_York date +%H%M); dow=$(TZ=America/New_York date +%u)
             if [ "$dow" -ge 6 ] || [ $((10#$hm)) -lt 400 ] || [ $((10#$hm)) -ge 2005 ]; then break; fi
             t0=$(date +%s)
@@ -102,7 +107,7 @@ jobs:
               echo "::warning::publish failed rc=$prc"; fail=1
               # Best effort: if transport recovers, publish failure status only.
               # If unavailable, Actions red and stale/no-run detection remain authoritative.
-              python3 collectors/status_failure.py publish-failed
+              python3 collectors/status_failure.py publish-failed "$snapshot"
               collectors/publish_feed.sh feed/status.json || true
             elif [ "$DRIVE_DELIVERY_ENABLED" = "true" ]; then
               # Only the actually published/verified snapshot, while inside quotes-loop.

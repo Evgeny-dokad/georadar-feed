@@ -52,5 +52,9 @@ class GuardTest(unittest.TestCase):
         self.assertFalse(g.window(datetime(2026,12,26,15,tzinfo=timezone.utc)))
         self.assertFalse(g.window(datetime(2026,12,23,2,tzinfo=timezone.utc)))
         self.assertTrue(g.window(NOW))
+        self.assertFalse(g.window(datetime(2026,12,25,15,tzinfo=timezone.utc)))
+        self.assertTrue(g.window(datetime(2026,12,24,18,20,tzinfo=timezone.utc)))
+        self.assertFalse(g.window(datetime(2026,12,24,22,5,tzinfo=timezone.utc)))
+        with self.assertRaises(ValueError):g.window(datetime(2028,1,3,15,tzinfo=timezone.utc))
 
 if __name__ == "__main__":unittest.main()

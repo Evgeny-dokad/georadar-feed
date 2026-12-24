@@ -91,6 +91,25 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual(self.pub(release(t3,"2026-12-23")),0)
         self.assertEqual(self.get("latest.json")["quotes"]["0"]["source_at"],"2026-12-23")
 
+    def test_calendar_session_release_and_diagnostic(self):
+        x=payload("2026-12-24T18:06:00Z")
+        x.update(started_at="2026-12-24T18:05:00Z",session="regular")
+        snap=self.root/"calendar-snap";snap.mkdir()
+        rev=self.rev()
+        f={"latest.json":save(self.inp/"latest.json",x),
+           "status.json":save(self.inp/"status.json",status(x["generated_at"]))}
+        self.assertEqual(p.publish(f,str(self.repo),wait=lambda _:None,snapshot_dir=snap),2)
+        self.assertEqual(self.rev(),rev)
+        self.assertEqual(p.diagnostic.read_failure(snap),{"category":"calendar_session_mismatch"})
+        x["session"]="post";save(f["latest.json"],x)
+        self.assertEqual(self.pub(f),0)
+        self.assertEqual(self.get("market_hist.json"),hist(["2026-12-21"]))
+        self.assertEqual(self.get("map.json")["synthetic"],1)
+        x.update(generated_at="2026-12-25T15:01:00Z",started_at="2026-12-25T15:00:00Z",session="regular")
+        with self.assertRaises(p.Rejected):p.validate_quotes(x)
+        x.update(generated_at="2028-01-03T15:01:00Z",started_at="2028-01-03T15:00:00Z",session="regular")
+        with self.assertRaisesRegex(p.Rejected,"market calendar coverage not verified"):p.validate_quotes(x)
+
     def test_status_failure_preserves_last_quote(self):
         f={"status.json":save(self.inp/"status.json",status(T2,False))}
         self.assertEqual(self.pub(f),0)
