@@ -10,6 +10,11 @@ from datetime import datetime, timezone
 
 import requests
 
+if __package__:
+    from .gdelt_contract import admit_gdelt
+else:
+    from gdelt_contract import admit_gdelt
+
 NOW = datetime.now(timezone.utc)
 H = {"User-Agent": "georadar-map-feed/1.0 (private research dashboard)"}
 
@@ -83,29 +88,19 @@ def eonet():
 def gdelt():
     qs = {"hormuz": '(hormuz OR houthi OR "red sea")',
           "chips": '("taiwan strait" OR "chip export" OR tariffs)'}
-    out, fails = [], []
+    responses, failures = {}, {}
     for n, (k, q) in enumerate(qs.items()):
         if n:
-            time.sleep(8)  # GDELT allows one request per ~5 s
+            time.sleep(8)  # Existing request cadence; no extra calls or retries.
         try:
-            j = get("https://api.gdeltproject.org/api/v2/doc/doc",
-                    params={"query": q, "mode": "artlist", "maxrecords": 25,
-                            "format": "json", "timespan": "12h"})
-            for a in j.get("articles", []):
-                sd = a.get("seendate", "")
-                t = f"{sd[0:4]}-{sd[4:6]}-{sd[6:8]}T{sd[9:11]}:{sd[11:13]}:{sd[13:15]}Z" if len(sd) >= 15 else None
-                out.append({"q": k, "t": t, "domain": a.get("domain"),
-                            "country": a.get("sourcecountry"), "title": a.get("title"),
-                            "url": a.get("url")})
+            payload = get("https://api.gdeltproject.org/api/v2/doc/doc",
+                          params={"query": q, "mode": "artlist", "maxrecords": 25,
+                                  "format": "json", "timespan": "12h"})
+            responses[k] = {"payload": payload, "received_at": now()}
         except Exception as e:  # noqa: BLE001
-            code = getattr(getattr(e, "response", None), "status_code", "")
-            fails.append(f"{k}: {type(e).__name__} {code}")
-    if not out and fails:
-        raise RuntimeError("; ".join(fails))
-    return {"status": "ok", "fetched_at": now(), "source": "GDELT DOC 2.0",
-            "source_url": "https://api.gdeltproject.org/api/v2/doc/doc", "cadence_min": 240,
-            "cls": "per", "note": "Статьи за 12 ч по двум темам" + (f" (ошибки: {'; '.join(fails)})" if fails else ""),
-            "items": out}
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            failures[k] = f"http-{code}" if type(code) is int and 100 <= code <= 599 else "transport-error"
+    return admit_gdelt(responses, failures, now())
 
 
 def main():
