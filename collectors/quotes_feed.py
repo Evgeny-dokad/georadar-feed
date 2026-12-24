@@ -15,17 +15,19 @@ import math
 import json
 import os
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 import yfinance as yf
 
 import market_scan
-from market_calendar import session as market_session, regular_close
+from market_calendar import NY, session as market_session, regular_close
 from publish_feed import history_dates
 
 INDICES = {
-    "Nasdaq": "^IXIC", "S&P 500": "^GSPC", "VIX": "^VIX", "US10Y": "^TNX",
+    "Nasdaq": "^IXIC", "S&P 500": "^GSPC",
+    "Dow Jones Industrial Average": "^DJI", "Russell 2000": "^RUT",
+    "VIX": "^VIX", "US10Y": "^TNX",
     "DXY": "DX-Y.NYB", "Gold": "GC=F", "Brent": "BZ=F", "SOX": "^SOX",
 }
 ETFS = ["QTUM", "UFO", "ITA", "SOXX", "IGV", "CIBR", "BOTZ", "URA", "REMX",
@@ -53,6 +55,34 @@ def rnd(x, n=4):
         return None
 
 
+def index_session_return(closes, sessions):
+    """Use only exact, consecutive US cash-index trading sessions.
+
+    A missing trading day is not a weekend/holiday. The provider has a short
+    window; an unknown calendar or nonconsecutive observation yields no return.
+    """
+    if len(closes) < sessions + 1:
+        return None
+    days = [x.date() for x in closes.index[-sessions-1:]]
+    try:
+        for earlier, later in zip(days, days[1:]):
+            if later <= earlier or regular_close(datetime(later.year, later.month, later.day, tzinfo=NY)) is None:
+                return None
+            prev = later - timedelta(days=1)
+            while prev > earlier and regular_close(datetime(prev.year, prev.month, prev.day, tzinfo=NY)) is None:
+                prev -= timedelta(days=1)
+            if prev != earlier or regular_close(datetime(earlier.year, earlier.month, earlier.day, tzinfo=NY)) is None:
+                return None
+        # Both endpoints and each intermediate bar must be valid observations.
+        values = [float(closes.iloc[i]) for i in range(-sessions-1, 0)]
+        if any(not math.isfinite(v) or v <= 0 for v in values):
+            return None
+        ret = (values[-1] / values[0] - 1) * 100
+        return round(ret, 3) if math.isfinite(ret) else None
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
 def batch_changes(symbols):
     """1d and 5d % change from daily closes (one batch request)."""
     out = {}
@@ -61,24 +91,58 @@ def batch_changes(symbols):
                          auto_adjust=False, group_by="ticker", threads=True)
     except Exception as e:  # noqa: BLE001
         errors.append(f"yahoo batch: {type(e).__name__}")
+        missing.extend(s for s in symbols if s in ("^DJI", "^RUT"))
         return out
     for s in symbols:
         try:
             c = df[s]["Close"].dropna()
-            if len(c) < 2:
+            exact_index = s in ("^DJI", "^RUT")
+            if len(c) < (1 if exact_index else 2):
                 missing.append(s)
                 continue
             last = float(c.iloc[-1])
             row = {"v": round(last, 4),
                    "received_at": utcnow(), "source_at": str(c.index[-1].date()), "source_at_kind": "bar_date",
-                   "chg": round((last / float(c.iloc[-2]) - 1) * 100, 3),
+                   "chg": index_session_return(c, 1) if exact_index else round((last / float(c.iloc[-2]) - 1) * 100, 3),
                    "date": str(c.index[-1].date())}
             if len(c) >= 6:
-                row["chg5"] = round((last / float(c.iloc[-6]) - 1) * 100, 3)
+                change5 = index_session_return(c, 5) if exact_index else round((last / float(c.iloc[-6]) - 1) * 100, 3)
+                if change5 is not None:
+                    row["chg5"] = change5
+            if exact_index and (row["chg"] is None or "chg5" not in row):
+                errors.append("yahoo index: daily change unavailable for incomplete sessions")
             out[s] = row
         except Exception:  # noqa: BLE001
             missing.append(s)
     return out
+
+
+def index_changes(ny):
+    """Existing daily-bar batch, with explicit cash-index source passports."""
+    raw = batch_changes(list(INDICES.values()))
+    indices = {}
+    for name, symbol in INDICES.items():
+        if symbol not in raw:
+            continue
+        row = raw[symbol]
+        # Require an honest day-only observation for the newly covered US cash
+        # indices. An ETF or a receipt time cannot substitute for that index.
+        if symbol in ("^DJI", "^RUT"):
+            try:
+                day = date.fromisoformat(row["source_at"])
+                if (row.get("source_at_kind") != "bar_date" or row.get("date") != day.isoformat()
+                    or row["source_at"] != day.isoformat() or day > ny.date()
+                    or regular_close(datetime.combine(day, ny.time(), tzinfo=ny.tzinfo)) is None
+                    or not math.isfinite(row["v"]) or row["v"] <= 0
+                    or (row["chg"] is not None and not math.isfinite(row["chg"])) or ("chg5" in row and not math.isfinite(row["chg5"]))):
+                    raise ValueError("invalid index daily bar")
+            except (KeyError, ValueError, TypeError, OverflowError):
+                missing.append(symbol)
+                continue
+            row = {**row, "bar_date": day.isoformat(), "src": "Yahoo Finance (daily bars, delayed)",
+                   "url": f"https://finance.yahoo.com/quote/{symbol}"}
+        indices[name] = {**row, "symbol": symbol}
+    return indices
 
 
 def usdils():
@@ -222,8 +286,7 @@ def main():
         errors.append("collect-failed: incomplete coverage or old daily bars")
     # Preserve legacy history byte-for-byte. Publishing latest/status without a history file
     # leaves the prior leased history untouched until source-date alignment can be verified.
-    idx_raw = batch_changes(list(INDICES.values()))
-    indices = {k: {**idx_raw[s], "symbol": s} for k, s in INDICES.items() if s in idx_raw}
+    indices = index_changes(ny)
     etfs = batch_changes(ETFS)
     fx = usdils()
     finished = utcnow()
