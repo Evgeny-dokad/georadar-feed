@@ -11,21 +11,28 @@ No personal data (quantities, prices paid) is ever read or written here.
 Every value carries its source and timestamp; anything missing is listed in "missing".
 """
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Mapping
+import logging
+from collections import Counter
 import math
 import json
 import os
 import time
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 import yfinance as yf
 
 import market_scan
-from market_calendar import session as market_session, regular_close
+from market_calendar import NY, session as market_session, regular_close
 from publish_feed import history_dates
+from fx_contract import boi_record, fx_digest, check_boi
 
 INDICES = {
-    "Nasdaq": "^IXIC", "S&P 500": "^GSPC", "VIX": "^VIX", "US10Y": "^TNX",
+    "Nasdaq": "^IXIC", "S&P 500": "^GSPC",
+    "Dow Jones Industrial Average": "^DJI", "Russell 2000": "^RUT",
+    "VIX": "^VIX", "US10Y": "^TNX",
     "DXY": "DX-Y.NYB", "Gold": "GC=F", "Brent": "BZ=F", "SOX": "^SOX",
 }
 ETFS = ["QTUM", "UFO", "ITA", "SOXX", "IGV", "CIBR", "BOTZ", "URA", "REMX",
@@ -53,6 +60,34 @@ def rnd(x, n=4):
         return None
 
 
+def index_session_return(closes, sessions):
+    """Use only exact, consecutive US cash-index trading sessions.
+
+    A missing trading day is not a weekend/holiday. The provider has a short
+    window; an unknown calendar or nonconsecutive observation yields no return.
+    """
+    if len(closes) < sessions + 1:
+        return None
+    days = [x.date() for x in closes.index[-sessions-1:]]
+    try:
+        for earlier, later in zip(days, days[1:]):
+            if later <= earlier or regular_close(datetime(later.year, later.month, later.day, tzinfo=NY)) is None:
+                return None
+            prev = later - timedelta(days=1)
+            while prev > earlier and regular_close(datetime(prev.year, prev.month, prev.day, tzinfo=NY)) is None:
+                prev -= timedelta(days=1)
+            if prev != earlier or regular_close(datetime(earlier.year, earlier.month, earlier.day, tzinfo=NY)) is None:
+                return None
+        # Both endpoints and each intermediate bar must be valid observations.
+        values = [float(closes.iloc[i]) for i in range(-sessions-1, 0)]
+        if any(not math.isfinite(v) or v <= 0 for v in values):
+            return None
+        ret = (values[-1] / values[0] - 1) * 100
+        return round(ret, 3) if math.isfinite(ret) else None
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
 def batch_changes(symbols):
     """1d and 5d % change from daily closes (one batch request)."""
     out = {}
@@ -61,37 +96,69 @@ def batch_changes(symbols):
                          auto_adjust=False, group_by="ticker", threads=True)
     except Exception as e:  # noqa: BLE001
         errors.append(f"yahoo batch: {type(e).__name__}")
+        missing.extend(s for s in symbols if s in ("^DJI", "^RUT"))
         return out
     for s in symbols:
         try:
             c = df[s]["Close"].dropna()
-            if len(c) < 2:
+            exact_index = s in ("^DJI", "^RUT")
+            if len(c) < (1 if exact_index else 2):
                 missing.append(s)
                 continue
             last = float(c.iloc[-1])
             row = {"v": round(last, 4),
                    "received_at": utcnow(), "source_at": str(c.index[-1].date()), "source_at_kind": "bar_date",
-                   "chg": round((last / float(c.iloc[-2]) - 1) * 100, 3),
+                   "chg": index_session_return(c, 1) if exact_index else round((last / float(c.iloc[-2]) - 1) * 100, 3),
                    "date": str(c.index[-1].date())}
             if len(c) >= 6:
-                row["chg5"] = round((last / float(c.iloc[-6]) - 1) * 100, 3)
+                change5 = index_session_return(c, 5) if exact_index else round((last / float(c.iloc[-6]) - 1) * 100, 3)
+                if change5 is not None:
+                    row["chg5"] = change5
+            if exact_index and (row["chg"] is None or "chg5" not in row):
+                errors.append("yahoo index: daily change unavailable for incomplete sessions")
             out[s] = row
         except Exception:  # noqa: BLE001
             missing.append(s)
     return out
 
 
+def index_changes(ny):
+    """Existing daily-bar batch, with explicit cash-index source passports."""
+    raw = batch_changes(list(INDICES.values()))
+    indices = {}
+    for name, symbol in INDICES.items():
+        if symbol not in raw:
+            continue
+        row = raw[symbol]
+        # Require an honest day-only observation for the newly covered US cash
+        # indices. An ETF or a receipt time cannot substitute for that index.
+        if symbol in ("^DJI", "^RUT"):
+            try:
+                day = date.fromisoformat(row["source_at"])
+                if (row.get("source_at_kind") != "bar_date" or row.get("date") != day.isoformat()
+                    or row["source_at"] != day.isoformat() or day > ny.date()
+                    or regular_close(datetime.combine(day, ny.time(), tzinfo=ny.tzinfo)) is None
+                    or not math.isfinite(row["v"]) or row["v"] <= 0
+                    or (row["chg"] is not None and not math.isfinite(row["chg"])) or ("chg5" in row and not math.isfinite(row["chg5"]))):
+                    raise ValueError("invalid index daily bar")
+            except (KeyError, ValueError, TypeError, OverflowError):
+                missing.append(symbol)
+                continue
+            row = {**row, "bar_date": day.isoformat(), "src": "Yahoo Finance (daily bars, delayed)",
+                   "url": f"https://finance.yahoo.com/quote/{symbol}"}
+        indices[name] = {**row, "symbol": symbol}
+    return indices
+
+
 def usdils():
     fx = {}
     try:
         r = requests.get("https://boi.org.il/PublicApi/GetExchangeRates", timeout=15)
-        for x in r.json().get("exchangeRates", []):
-            if x.get("key") == "USD":
-                fx["boi"] = {"price": x.get("currentExchangeRate"),
-                             "chg_pct": x.get("currentChange"),
-                             "ts": x.get("lastUpdate"), "received_at": utcnow(), "source_at": x.get("lastUpdate"),
-                             "src": "Bank of Israel (שער יציג)",
-                             "url": "https://www.boi.org.il/en/economic-roles/financial-markets/exchange-rates/"}
+        r.raise_for_status()
+        rows = [x for x in r.json().get("exchangeRates", []) if isinstance(x, dict) and x.get("key") == "USD"]
+        if len(rows) != 1:
+            raise ValueError("missing or conflicting BoI USD rate")
+        fx["boi"] = boi_record(rows[0], utcnow())
     except Exception as e:  # noqa: BLE001
         errors.append(f"boi: {type(e).__name__}")
     try:
@@ -109,19 +176,107 @@ def usdils():
     return fx
 
 
+def yahoo_prior_session(bar_day):
+    """Previous known US cash trading day, never inferred from receipt time."""
+    for offset in range(1, 13):
+        prior = date.fromordinal(bar_day.toordinal() - offset)
+        # Noon UTC is within the US pre-market/regular calendar window for
+        # both standard and daylight time; it is not an observation timestamp.
+        sess, _ = market_session(datetime(prior.year, prior.month, prior.day, 12, tzinfo=timezone.utc))
+        if sess != "closed":
+            return prior
+    return None
+
+
+# The collector is pinned to yfinance==1.8.0. Its download implementation
+# calls Ticker.history once per ticker in a CPU-bounded pool, then discards
+# the Ticker. PriceHistory caches the same chart response's metadata before
+# parsing its OHLCV. Keeping that object gives us identity without a new
+# request. Never call info, history_metadata or tradingPeriods here.
+_YF_METADATA_FIELDS = ("symbol", "currency", "exchangeName", "fullExchangeName",
+                       "exchangeTimezoneName", "instrumentType")
+_YF_VERSION = "1.8.0"
+# Map explicit Yahoo chart code AND name to an *operating listing MIC*.
+# ISO 10383 / Nasdaq Trader NFNDS (not an individual trade execution venue).
+_YF_LISTINGS = {
+    ("NMS", "NasdaqGS"): ("XNAS", "NASDAQ"),
+    ("NGM", "NasdaqGM"): ("XNAS", "NASDAQ"),
+    ("NCM", "NasdaqCM"): ("XNAS", "NASDAQ"),
+    ("NYQ", "NYSE"): ("XNYS", "NYSE"),
+    ("ASE", "NYSE American"): ("XASE", "AMEX"),
+    ("PCX", "NYSEArca"): ("ARCX", "NYSE ARCA"),
+}
+_UNIVERSE_LISTINGS = {"nasdaq": "XNAS", "nyse": "XNYS", "amex": "XASE", "arca": "ARCX",
+                     "bats": "BATS", "iex": "IEXG"}
+
+
+def _stock_chunk_session():
+    # Same session initialization as yfinance.multi._download_impl (1.8.0).
+    from yfinance._http import new_session
+    from yfinance.data import YfData
+    YfData(session=new_session())
+
+
+def _stock_history_one(symbol):
+    try:
+        ticker = yf.Ticker(symbol)
+        bars = ticker.history(period="5d", interval="1d", start=None, end=None, prepost=False,
+                              actions=False, auto_adjust=False, back_adjust=False, repair=False,
+                              rounding=False, keepna=False, timeout=10, raise_errors=True)
+    except Exception:  # noqa: BLE001
+        return None, None
+    # Read cached, already-loaded metadata only. Accessing the public lazy
+    # property without this cache can fetch a new history response.
+    try:
+        cached = getattr(getattr(ticker, "_price_history", None), "_history_metadata", None)
+        metadata = {k: cached[k] for k in _YF_METADATA_FIELDS if k in cached} if isinstance(cached, dict) else None
+    except Exception:  # noqa: BLE001
+        metadata = None
+    return bars, metadata
+
+
+def _download_stock_chunk(part):
+    if getattr(yf, "__version__", None) != _YF_VERSION:
+        # Do not assume private metadata cache behavior in untested versions.
+        # Retain the original prices-only path and do not attest identity.
+        df = yf.download(part, period="5d", interval="1d", progress=False, group_by="ticker",
+                         threads=True, auto_adjust=False)
+        return {symbol: (df[symbol], None) for symbol in part if df is not None and symbol in df}
+    if not part:
+        return {}
+    _stock_chunk_session()
+    symbols = list(dict.fromkeys(s.upper() for s in part))
+    workers = min(len(symbols), os.cpu_count() or 1)
+    if logging.getLogger("yfinance").isEnabledFor(logging.DEBUG):
+        workers = 1
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        rows = dict(zip(symbols, executor.map(_stock_history_one, symbols)))
+    return {symbol: rows.get(symbol.upper(), (None, None)) for symbol in part}
+
+
+def _source_listing(symbol, metadata):
+    """Only supported USD equities explicitly identified in this price series."""
+    if not isinstance(metadata, Mapping) or any(type(metadata.get(k)) is not str for k in _YF_METADATA_FIELDS):
+        return None
+    if (metadata["symbol"] != symbol or metadata["currency"] != "USD" or
+            metadata["exchangeTimezoneName"] != "America/New_York" or metadata["instrumentType"] != "EQUITY"):
+        return None
+    return _YF_LISTINGS.get((metadata["exchangeName"], metadata["fullExchangeName"]))
+
+
 def yahoo_batch(symbols, chunk=400):
     """Last daily bar for every symbol (today's bar is live-updating, delayed) in chunks."""
     out = {}
     ysym = {s: s.replace("/", "-").replace("^", "-P") for s in symbols}
     rev = {v: k for k, v in ysym.items()}
+    aliases = Counter(ysym.values())
     ys = list(rev)
     for i in range(0, len(ys), chunk):
         part = ys[i:i + chunk]
         df = None
         for attempt in range(2):  # bounded retry with backoff; failures stay visible in "errors"
             try:
-                df = yf.download(part, period="5d", interval="1d", progress=False, group_by="ticker",
-                                 threads=True, auto_adjust=False)
+                df = _download_stock_chunk(part)
                 break
             except Exception as e:  # noqa: BLE001
                 if attempt == 1:
@@ -133,13 +288,39 @@ def yahoo_batch(symbols, chunk=400):
         receipt = utcnow()
         for y in part:
             try:
-                d = df[y][["Close", "Volume"]].dropna()
-                if len(d) < 2:
+                bars, metadata = df.get(y, (None, None))
+                if bars is None:
                     continue
-                last, prev = float(d["Close"].iloc[-1]), float(d["Close"].iloc[-2])
-                out[rev[y]] = {"price": round(last, 4), "prev_close": round(prev, 4),
-                               "chg": round(last - prev, 4), "chg_pct": round((last / prev - 1) * 100, 3),
-                               "volume": float(d["Volume"].iloc[-1]), "date": str(d.index[-1].date()), "received_at": receipt}
+                # A reported different symbol is a wrong-series risk; don't
+                # publish that price as the requested symbol.
+                if isinstance(metadata, Mapping) and metadata.get("symbol") is not None and metadata["symbol"] != y:
+                    continue
+                d = bars[["Close", "Volume"]].dropna()
+                if len(d) < 1:
+                    continue
+                last = float(d["Close"].iloc[-1])
+                day = d.index[-1].date()
+                if not math.isfinite(last) or last <= 0:
+                    continue
+                prev = prev_day = change = pct = None
+                if len(d) >= 2 and aliases[y] == 1:
+                    try:
+                        prior = d.index[-2].date()
+                        previous_value = float(d["Close"].iloc[-2])
+                        _, day_ny = market_session(datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc))
+                        if (regular_close(day_ny) is not None and prior == yahoo_prior_session(day)
+                            and math.isfinite(previous_value) and round(previous_value, 4) > 0):
+                            raw_change, raw_pct = last - previous_value, (last / previous_value - 1) * 100
+                            if math.isfinite(raw_change) and math.isfinite(raw_pct):
+                                prev, prev_day = round(previous_value, 4), prior.isoformat()
+                                change, pct = round(raw_change, 4), round(raw_pct, 3)
+                    except (ValueError, TypeError, OverflowError):
+                        pass
+                out[rev[y]] = {"price": round(last, 4), "prev_close": prev,
+                               "prev_close_date": prev_day, "chg": change, "chg_pct": pct,
+                               "volume": float(d["Volume"].iloc[-1]), "date": day.isoformat(), "received_at": receipt}
+                if aliases[y] == 1 and rev[y] == y and _source_listing(y, metadata):
+                    out[rev[y]]["source_identity"] = {k: metadata[k] for k in _YF_METADATA_FIELDS}
             except Exception:  # noqa: BLE001
                 pass
     return out
@@ -193,11 +374,26 @@ def main():
                 errors.append("yahoo source date: malformed bar")
                 continue
             q = {"t": sym, "price": y["price"], "chg": y["chg"], "chg_pct": y["chg_pct"], "volume": y["volume"],
-                 "prev_close": y["prev_close"], "mcap": mcap, "bar_date": y["date"], "ts": ts,
+                 "prev_close": y["prev_close"], "prev_close_date": y.get("prev_close_date"),
+                 "mcap": mcap, "bar_date": y["date"], "ts": ts,
                  "received_at": y["received_at"], "source_at": y["date"], "source_at_kind": "bar_date",
                  "kind": "current" if y["date"] == ny.date().isoformat() else "close",
                  "session": sess, "src": "Yahoo Finance (batch, delayed)",
                  "url": f"https://finance.yahoo.com/quote/{sym}"}
+            # The existing universe's market is only corroboration. It must
+            # not manufacture an identity in the absence of chart metadata.
+            metadata = y.get("source_identity")
+            listing = _source_listing(sym, metadata)
+            if listing:
+                mic, exchange = listing
+                expected_mic = _UNIVERSE_LISTINGS.get(str(exch).lower())
+                if expected_mic and expected_mic != mic:
+                    errors.append("yahoo source identity: conflicting listing")
+                else:
+                    q.update(currency="USD", mic=mic, exchange=exchange,
+                             source_identity={"kind": "yahoo_chart_listing", **{k: metadata[k] for k in _YF_METADATA_FIELDS}},
+                             identity={"ticker": sym, "currency": "USD", "mic": mic,
+                                       "src": q["src"], "url": q["url"], "as_of": q["bar_date"], "verified": True})
         elif price is not None:
             q = {"t": sym, "price": price, "chg": chg, "chg_pct": chg_pct, "volume": vol, "mcap": mcap,
                  "ts": ts, "received_at": scan_received_at, "source_at": None, "source_at_kind": "unknown",
@@ -222,11 +418,25 @@ def main():
         errors.append("collect-failed: incomplete coverage or old daily bars")
     # Preserve legacy history byte-for-byte. Publishing latest/status without a history file
     # leaves the prior leased history untouched until source-date alignment can be verified.
-    idx_raw = batch_changes(list(INDICES.values()))
-    indices = {k: {**idx_raw[s], "symbol": s} for k, s in INDICES.items() if s in idx_raw}
+    indices = index_changes(ny)
     etfs = batch_changes(ETFS)
     fx = usdils()
     finished = utcnow()
+    # FX enrichment never blocks otherwise valid equity collection. Do not bind
+    # a malformed optional object, and do not report it as an admitted official rate.
+    had_fx = bool(fx)
+    for key in list(fx):
+        try:
+            if key not in ("boi", "market") or not isinstance(fx[key], dict):
+                raise ValueError("unknown FX object")
+            fx_digest(fx[key])  # finite JSON only
+            if key == "boi":
+                check_boi(fx[key], finished)
+        except (TypeError, ValueError, OverflowError):
+            errors.append(f"{'boi' if key == 'boi' else 'yahoo'} FX: invalid optional record")
+            del fx[key]
+    if had_fx and not fx:
+        missing.append("USDILS")
     feed = {
         "v": 2,
         "generated_at": finished, "started_at": ts,
@@ -262,6 +472,11 @@ def main():
                if os.environ.get("GITHUB_RUN_ID") else None)
     status = {"v": 1, "status": feed["status"], "collect_ok": ok, "publish_ok": True, "generated_at": finished, "n_quotes": len(quotes),
               "errors": errors, "diagnostics": diag, "run_url": run_url}
+    if ok:
+        # Stock digest is unchanged; optional FX content has its own digest
+        # and exact matching successful status. Failed status authenticates no FX.
+        feed["release"]["fx_digest"] = fx_digest(fx)
+        status["fx_digest"] = feed["release"]["fx_digest"]
     with open("feed/status.json", "w", encoding="utf-8") as f:
         json.dump(status, f, ensure_ascii=False, separators=(",", ":"))
     if not ok:

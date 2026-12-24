@@ -15,6 +15,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __package__:
+    from .fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
+else:
+    from fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
+
 MIN_QUOTES = 3000
 MAX_BYTES = 64 * 1024 * 1024
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
@@ -72,6 +77,10 @@ def validate_document(name, raw, *, min_quotes=MIN_QUOTES):
                 not isinstance(release, dict) or not isinstance(release.get("id"), str) or
                 release.get("digest") != quote_digest(quotes)):
             raise DeliveryError("latest.json schema, coverage or digest invalid")
+        try:
+            validate_fx_release(obj)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise DeliveryError("invalid optional FX envelope") from e
     elif name == "status.json":
         if (obj.get("v") != 1 or type(obj.get("collect_ok")) is not bool or
                 obj.get("status") not in ("ok", "degraded", "collect-failed", "publish-failed") or
@@ -79,6 +88,10 @@ def validate_document(name, raw, *, min_quotes=MIN_QUOTES):
                 (obj["collect_ok"] and obj.get("publish_ok") is not False and obj["n_quotes"] < min_quotes) or
                 (not obj["collect_ok"] and obj["status"] == "ok")):
             raise DeliveryError("status.json schema invalid")
+        try:
+            validate_status_fx(obj)
+        except ValueError as e:
+            raise DeliveryError("invalid optional FX status digest") from e
     else:
         raise DeliveryError("unsupported file")
     return Document(raw, obj, stamp)
@@ -93,6 +106,10 @@ def load_release(path, *, min_quotes=MIN_QUOTES):
                 status.obj["n_quotes"] != latest.obj["n_quotes"] or
                 status.obj["status"] != latest.obj.get("status")):
             raise DeliveryError("published release mismatch")
+        try:
+            validate_fx_pair(latest.obj, status.obj)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise DeliveryError("FX release/status mismatch") from e
     elif status.stamp < latest.stamp:
         raise DeliveryError("failed status older than latest release")
     return docs
