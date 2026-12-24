@@ -6,6 +6,7 @@ replaced, and independent files are copied from the latest leased tree.
 No secrets or remote command error text are printed.
 """
 import json
+from copy import deepcopy
 import hashlib
 import math
 import os
@@ -19,14 +20,29 @@ from datetime import date, datetime, timezone
 
 if __package__:
     from . import publish_diagnostics as diagnostic
-    from .market_calendar import session as market_session
+    from .market_calendar import NY, regular_close, session as market_session
     from .fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
 else:
     import publish_diagnostics as diagnostic
-    from market_calendar import session as market_session
+    from market_calendar import NY, regular_close, session as market_session
     from fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
 
 FILES = {"latest.json", "status.json", "market_hist.json", "map.json"}
+# Internal publisher-owned metadata, NOT accepted from caller, NOT exported
+# to Drive/legacy latest consumers. Preserve prior last-good rows here only.
+QUARANTINE = "quote_quarantine.json"
+MAX_QUARANTINE = 20000
+ARCHIVE_KEYS = frozenset(("v", "generated_at", "records", "digest"))
+LISTINGS = {
+    ("NMS", "NasdaqGS"): ("XNAS", "NASDAQ"),
+    ("NGM", "NasdaqGM"): ("XNAS", "NASDAQ"),
+    ("NCM", "NasdaqCM"): ("XNAS", "NASDAQ"),
+    ("NYQ", "NYSE"): ("XNYS", "NYSE"),
+    ("ASE", "NYSE American"): ("XASE", "AMEX"),
+    ("PCX", "NYSEArca"): ("ARCX", "NYSE ARCA"),
+}
+RETAINED_FIELDS = frozenset(("retained", "retained_kind", "retained_reason"))
+
 
 
 class Rejected(ValueError):
@@ -117,6 +133,194 @@ def validate_source_day_progress(new, old):
                        {"known_day_regressions": older, "unknown_day_regressions": unknown})
 
 
+def _digest(obj):
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=True, allow_nan=False).encode()).hexdigest()
+
+
+def _listing(row, symbol, day):
+    """Exact chart-bound listing only; a ticker string is not identity."""
+    m = row.get("source_identity")
+    if not isinstance(m, dict) or m.get("kind") != "yahoo_chart_listing" or (
+            m.get("symbol") != symbol or m.get("currency") != "USD" or
+            m.get("exchangeTimezoneName") != "America/New_York" or m.get("instrumentType") != "EQUITY"):
+        return None
+    code, name = m.get("exchangeName"), m.get("fullExchangeName")
+    if type(code) is not str or type(name) is not str:
+        return None
+    expected = LISTINGS.get((code, name))
+    if expected is None or row.get("currency") != "USD" or (row.get("mic"), row.get("exchange")) != expected:
+        return None
+    if row.get("identity") != {"ticker": symbol, "currency": "USD", "mic": expected[0],
+                               "src": row.get("src"), "url": row.get("url"), "as_of": day, "verified": True}:
+        return None
+    return expected
+
+
+def _dated_row(row, symbol, asof, *, need_listing=False):
+    """Provenance of a prior Yahoo observation without inventing identity/time."""
+    day = source_day(row)
+    if not day or row.get("t") != symbol or row.get("kind") not in ("current", "close") or (
+            RETAINED_FIELDS & row.keys()) or row.get("src") != "Yahoo Finance (batch, delayed)" or (
+            row.get("url") != f"https://finance.yahoo.com/quote/{symbol}"):
+        return False
+    try:
+        value = row.get("price")
+        received = timestamp(row.get("received_at"))
+        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0 or received > asof:
+            return False
+        if day > received.astimezone(NY).date().isoformat():
+            return False
+        if row.get("kind") == "current" and day != received.astimezone(NY).date().isoformat():
+            return False
+        d = date.fromisoformat(day)
+        if regular_close(datetime(d.year,d.month,d.day,12,tzinfo=NY)) is None:
+            return False
+        identity_fields = ("source_identity", "identity", "currency", "mic", "exchange")
+        if (need_listing or any(k in row for k in identity_fields)) and not _listing(row, symbol, day):
+            return False
+        return True
+    except (Rejected, TypeError, ValueError, OverflowError):
+        return False
+
+
+def _archive(old_dir, latest):
+    """Verify the sidecar read from the same leased tree, not a new request."""
+    path = old_dir / QUARANTINE
+    release = latest.get("release", {}) if latest else {}
+    if not isinstance(release, dict):
+        raise Rejected("invalid quote quarantine")
+    bound = release.get("quarantine_digest")
+    if not path.exists() and not path.is_symlink():
+        if bound is not None:
+            raise Rejected("invalid quote quarantine")
+        return None
+    obj = read(path)
+    records = obj.get("records")
+    if (obj.keys() != ARCHIVE_KEYS or obj.get("v") != 1 or not latest or
+            obj.get("generated_at") != latest.get("generated_at") or
+            not isinstance(records, dict) or not isinstance(latest.get("quotes"), dict) or
+            records.keys() & latest["quotes"].keys() or len(records) > MAX_QUARANTINE or
+            _digest(records) != obj.get("digest") or bound != obj.get("digest")):
+        raise Rejected("invalid quote quarantine")
+    for sym, row in records.items():
+        if not _dated_row(row, sym, timestamp(obj["generated_at"])):
+            raise Rejected("invalid quote quarantine")
+    return obj
+
+
+def quarantine_payload(new, stat, old, archive):
+    """Recompute on every lease. Prior rows are never copied into latest.quotes.
+
+    Missing symbols also retain a monotonic floor, so an omitted ticker cannot
+    return later with an older source day and bypass the source-day guard.
+    """
+    previous = old.get("quotes")
+    if not isinstance(previous, dict):
+        if archive is not None:
+            raise Rejected("invalid quote quarantine")
+        return new, stat, None
+    carried = archive["records"] if archive is not None else {}
+    baseline = {**previous, **carried}
+    drop = {}
+    saved = {}
+    old_at = timestamp(old["generated_at"])
+    new_at = timestamp(new["generated_at"])
+    collection_day = (timestamp(new["started_at"]).astimezone(NY).date().isoformat()
+                      if new.get("started_at") is not None else None)
+    # A known source-day floor persists even if a symbol disappears. Legacy
+    # undated rows never create a floor and never populate the archive.
+    for sym, prior in baseline.items():
+        day = source_day(prior)
+        if day is None:
+            continue
+        row = new["quotes"].get(sym)
+        after = source_day(row)
+        reason = ("source_day_missing" if row is None else
+                  "source_day_unknown" if after is None else
+                  "source_day_regression" if after < day else None)
+        # Previously quarantined symbols recover only on validated chart
+        # identity. A same-day fresh *receipt* without identity cannot recover.
+        if reason is None and sym in carried:
+            if (row.get("kind") != "current" or after != collection_day or
+                    not _dated_row(row, sym, new_at, need_listing=True) or
+                    (_listing(prior, sym, day) is not None and
+                     _listing(row, sym, after) != _listing(prior, sym, day))):
+                reason = "source_identity_unknown"
+        if reason is None:
+            continue
+        if not _dated_row(prior, sym, old_at):
+            # Keep original diagnosis for legacy/minimal observations where
+            # a last-good provenance cannot be validated for safe quarantine.
+            raise Rejected("quote release would regress an observed source day",
+                           {"known_day_regressions": int(reason == "source_day_regression"),
+                            "unknown_day_regressions": int(reason == "source_day_unknown")})
+        saved[sym] = prior
+        if row is not None:
+            drop[sym] = reason
+    if not saved and archive is None:
+        return new, stat, None
+    counts = {"known_day_regressions": sum(x == "source_day_regression" for x in drop.values()),
+              "unknown_day_regressions": sum(x == "source_day_unknown" for x in drop.values())}
+    diag = new.get("diagnostics")
+    if not isinstance(diag, dict) or new.get("started_at") is None or len(saved) > MAX_QUARANTINE:
+        raise Rejected("quote release would regress an observed source day", counts)
+    eligible, minimum = diag.get("eligible"), diag.get("min_coverage")
+    if (type(eligible) is not int or eligible <= 0 or type(minimum) is not int or
+            minimum < max(3000, (eligible * 8 + 9) // 10)):
+        raise Rejected("quote release would regress an observed source day", counts)
+    admitted = {sym: q for sym, q in new["quotes"].items() if sym not in drop}
+    session, ny = market_session(timestamp(new["started_at"]))
+    today = ny.date().isoformat()
+    # Refuse an independently malformed/future dated incoming observation.
+    # The existing producer already guards its dates; don't silently certify
+    # an invalid row by making a derived release.
+    for sym, row in admitted.items():
+        if source_day(row) is not None and not _dated_row(row, sym, new_at):
+            raise Rejected("quote release would regress an observed source day", counts)
+    current = sum(q.get("kind") == "current" and source_day(q) == today for q in admitted.values())
+    if (len(admitted) < minimum or len(admitted)*5 < len(previous)*4 or
+            session == "regular" and current < 3000):
+        raise Rejected("quote release would regress an observed source day", counts)
+    out, status = deepcopy(new), deepcopy(stat)
+    obj = {"v": 1, "generated_at": new["generated_at"], "records": saved, "digest": _digest(saved)}
+    out["release"].update(candidate_digest=new["release"]["digest"], quarantine_digest=obj["digest"],
+                          digest=_digest(admitted))
+    out["quotes"] = admitted
+    # Missing is explicitly reported, never counted as current. Sidecar price
+    # values are not in latest.json, status.json, Drive or market_hist.json.
+    if not isinstance(out.get("missing"), list) or any(not isinstance(x, str) for x in out["missing"]):
+        raise Rejected("invalid quote quarantine")
+    out["missing"] = sorted(set(out["missing"]) | set(saved))
+    genuine_yahoo = sum(source_day(q) is not None for q in admitted.values())
+    out["n_quotes"], out["n_current"] = len(admitted), current
+    out["diagnostics"].update(yahoo_quotes=genuine_yahoo,
+        nasdaq_fallback_quotes=len(admitted)-genuine_yahoo, current_bar_count=current,
+        genuine_quote_count=len(admitted), quarantine_count=len(saved), dropped_count=len(drop),
+        **counts)
+    if saved:
+        if not isinstance(out.get("errors"), list):
+            raise Rejected("invalid quote quarantine")
+        out["errors"] = out["errors"] + ["source-day-quarantine: unavailable symbols omitted from quotes; last good kept separately"]
+        out["status"] = "degraded"
+    status.update(status=out["status"], n_quotes=out["n_quotes"], errors=out.get("errors", []),
+                  diagnostics=out["diagnostics"], quarantine_digest=obj["digest"])
+    validate_quotes(out)
+    return out, status, obj
+
+
+def write_derived(directory, latest, stat, archive):
+    if directory is None:
+        raise Rejected("invalid quote quarantine")
+    directory.mkdir()
+    result = {}
+    for name, obj in (("latest.json", latest), ("status.json", stat), (QUARANTINE, archive)):
+        path = directory / name
+        path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+        result[name] = path
+    return result
+
+
 def validate_status(v):
     timestamp(v.get("generated_at"))
     if v.get("v") != 1 or type(v.get("collect_ok")) is not bool:
@@ -153,16 +357,20 @@ def validate_history(new, old):
         raise Rejected("history writes paused pending aligned source dates")
 
 
-def choose_update(old_dir, inputs):
+def choose_update(old_dir, inputs, derived_dir=None):
     """Plan updates for one snapshot. Nothing is written until all validate."""
     new = {n: read(p) for n, p in inputs.items()}
     old = {n: read(old_dir / n) for n in FILES if (old_dir / n).exists()}
+    if not inputs.keys() <= FILES:
+        raise Rejected("invalid quote quarantine")
     selected = dict(inputs)
     latest = new.get("latest.json")
     stat = new.get("status.json")
     history = new.get("market_hist.json")
     if stat is not None:
         validate_status(stat)
+        if "quarantine_digest" in stat and (not stat["collect_ok"] or stat.get("publish_ok") is False):
+            raise Rejected("invalid quote quarantine")
         previous = old.get("status.json")
         if previous and timestamp(stat["generated_at"]) < timestamp(previous["generated_at"]):
             # A stale attempt must not overwrite a newer release/status.
@@ -170,6 +378,10 @@ def choose_update(old_dir, inputs):
             latest = stat = history = None
     if latest is not None:
         validate_quotes(latest)
+        if (any(k in latest["release"] for k in ("candidate_digest", "quarantine_digest")) or
+                any(RETAINED_FIELDS & q.keys() or q.get("kind") == "retained" for q in latest["quotes"].values()) or
+                stat is not None and "quarantine_digest" in stat):
+            raise Rejected("invalid quote quarantine")
         if stat is None or not stat["collect_ok"] or stat.get("publish_ok") is False or stat["generated_at"] != latest["generated_at"] or stat.get("n_quotes") != latest.get("n_quotes") or stat.get("status") != latest.get("status"):
             raise Rejected("quote/status generation mismatch")
         try:
@@ -179,7 +391,12 @@ def choose_update(old_dir, inputs):
         previous = old.get("latest.json")
         if previous is not None:
             old_at, new_at = timestamp(previous.get("generated_at")), timestamp(latest["generated_at"])
-            if new_at > old_at:
+            if new_at >= old_at:
+                archive = _archive(old_dir, previous)
+                original = latest
+                latest, stat, next_archive = quarantine_payload(latest, stat, previous, archive)
+                if latest is not original:
+                    selected.update(write_derived(derived_dir, latest, stat, next_archive))
                 validate_source_day_progress(latest, previous)
             if new_at > old_at and isinstance(previous.get("quotes"), dict) and len(latest["quotes"]) * 5 < len(previous["quotes"]) * 4:
                 raise Rejected("quote release loses substantial previous coverage")
@@ -188,10 +405,15 @@ def choose_update(old_dir, inputs):
                 latest = stat = history = None
             elif new_at == old_at and latest != previous:
                 raise Rejected("conflicting quote payload at same time")
+        else:
+            _archive(old_dir, None)
     elif stat is not None and stat["collect_ok"] and stat.get("publish_ok") is not False:
         existing = old.get("latest.json")
         if not existing or existing.get("generated_at") != stat["generated_at"]:
             raise Rejected("success status without matching quote payload")
+        if existing.get("release", {}).get("quarantine_digest") != stat.get("quarantine_digest"):
+            raise Rejected("invalid quote quarantine")
+        _archive(old_dir, existing)
         try:
             validate_fx_pair(existing, stat)
         except (TypeError, ValueError, OverflowError) as e:
@@ -256,7 +478,7 @@ def publish(inputs, url, wait=time.sleep, attempts=4, snapshot_dir=None):
                 old, out = d / "old", d / "out"
                 git(["clone", "-q", "--depth", "1", "-b", "feed", url, str(old)])
                 lease = git(["rev-parse", "HEAD"], old)
-                selected = choose_update(old, inputs)
+                selected = choose_update(old, inputs, d / "derived")
                 if not selected:
                     if snapshot_dir:
                         export_snapshot(old, snapshot_dir)
