@@ -22,14 +22,14 @@ RECEIPT="2026-12-22T15:03:00Z"
 FINISH="2026-12-22T15:05:00Z"
 
 class ProducerTest(unittest.TestCase):
-    def run_fixture(self,count=3002,bar=DAY,now=START,history=None,past_last=0,listed_only=False):
+    def run_fixture(self,count=3002,bar=DAY,now=START,history=None,past_last=0,listed_only=False,receipt=RECEIPT,finish=FINISH):
         rows=[[f"X{i}",None if listed_only else 10,1,1,100,None,"","","TEST"] for i in range(3002)]
-        result={f"X{i}":{"price":10,"chg":1,"chg_pct":10,"volume":100,"prev_close":9,"date":bar if i<count-past_last else "2026-12-21","received_at":RECEIPT} for i in range(count)}
+        result={f"X{i}":{"price":10,"chg":1,"chg_pct":10,"volume":100,"prev_close":9,"date":bar if i<count-past_last else "2026-12-21","received_at":receipt} for i in range(count)}
         with tempfile.TemporaryDirectory() as d:
             old=os.getcwd()
             os.chdir(d)
             try:
-                with patch.object(q,"NOW",now), patch.object(q,"utcnow",return_value=FINISH),patch.object(q,"errors",[]),patch.object(q,"missing",[]),patch.object(q.market_scan,"scan",return_value=rows),patch.object(q.market_scan,"notes",[]),patch.object(q.market_scan,"source","Nasdaq Trader symbol directory" if listed_only else "Nasdaq"),patch.object(q,"yahoo_batch",return_value=result),patch.object(q,"batch_changes",return_value={}),patch.object(q,"usdils",return_value={}),patch.object(q,"load_hist",return_value=history),patch.object(q.time,"sleep",return_value=None),contextlib.redirect_stdout(io.StringIO()):
+                with patch.object(q,"NOW",now), patch.object(q,"utcnow",return_value=finish),patch.object(q,"errors",[]),patch.object(q,"missing",[]),patch.object(q.market_scan,"scan",return_value=rows),patch.object(q.market_scan,"notes",[]),patch.object(q.market_scan,"source","Nasdaq Trader symbol directory" if listed_only else "Nasdaq"),patch.object(q,"yahoo_batch",return_value=result),patch.object(q,"batch_changes",return_value={}),patch.object(q,"usdils",return_value={}),patch.object(q,"load_hist",return_value=history),patch.object(q.time,"sleep",return_value=None),contextlib.redirect_stdout(io.StringIO()):
                     try:q.main()
                     except SystemExit:pass
                 return {x.name:json.loads(x.read_text()) for x in Path("feed").glob("*.json")}
@@ -76,6 +76,29 @@ class ProducerTest(unittest.TestCase):
         original=json.loads(json.dumps(h))
         r=self.run_fixture(now=datetime(2026,12,22,21,25,tzinfo=timezone.utc),history=h)
         self.assertNotIn("market_hist.json",r)
+        self.assertEqual(h,original)
+
+    def test_early_close_and_holiday_legacy_history_always_frozen(self):
+        h={"dates":["2026-12-21"],"v":{},"c":{}}
+        original=json.loads(json.dumps(h))
+        for hour,minute in [(17,59),(18,5),(18,19),(18,20)]:
+            start=datetime(2026,12,24,hour,minute,tzinfo=timezone.utc)
+            r=self.run_fixture(bar="2026-12-24",now=start,history=h,
+                               receipt=start.isoformat(),finish=start.isoformat())
+            self.assertEqual(r["latest.json"]["session"],"regular" if hour<18 else "post")
+            self.assertNotIn("market_hist.json",r)
+            self.assertEqual(r["latest.json"]["history_update"],"paused_legacy_unverified")
+            self.assertEqual(h,original)
+        start=datetime(2026,12,25,15,tzinfo=timezone.utc)
+        invalid=self.run_fixture(bar="2026-12-25",now=start,history=h,
+                                 receipt=start.isoformat(),finish=start.isoformat())
+        self.assertNotIn("latest.json",invalid)
+        self.assertNotIn("market_hist.json",invalid)
+        self.assertEqual(invalid["status.json"]["status"],"collect-failed")
+        old=self.run_fixture(bar="2026-12-24",now=start,history=h,
+                             receipt=start.isoformat(),finish=start.isoformat())
+        self.assertEqual(old["latest.json"]["session"],"closed")
+        self.assertNotIn("market_hist.json",old)
         self.assertEqual(h,original)
 
     def test_silent_unpriced_eligible_symbols_reported(self):

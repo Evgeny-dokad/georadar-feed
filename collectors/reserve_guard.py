@@ -12,9 +12,11 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+if __package__:
+    from .market_calendar import NY, collection_window
+else:
+    from market_calendar import NY, collection_window
 
-NY = ZoneInfo("America/New_York")
 PERIOD = 900
 MAX_RESERVE_AGE = 1800
 MIN_QUOTES = 3000
@@ -29,9 +31,7 @@ def stamp(x):
 
 
 def window(now):
-    local = now.astimezone(NY)
-    minutes = local.hour * 60 + local.minute
-    return local.weekday() < 5 and 240 <= minutes < 1205
+    return collection_window(now)
 
 
 def active_runs(runs, current_id):

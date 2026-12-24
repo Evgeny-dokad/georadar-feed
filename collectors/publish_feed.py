@@ -17,11 +17,20 @@ import tempfile
 import time
 from datetime import date, datetime, timezone
 
+if __package__:
+    from . import publish_diagnostics as diagnostic
+    from .market_calendar import session as market_session
+else:
+    import publish_diagnostics as diagnostic
+    from market_calendar import session as market_session
+
 FILES = {"latest.json", "status.json", "market_hist.json", "map.json"}
 
 
 class Rejected(ValueError):
-    pass
+    def __init__(self, message, counts=None):
+        super().__init__(message)
+        self.counts = counts
 
 
 def timestamp(s):
@@ -45,7 +54,15 @@ def read(path):
 
 
 def validate_quotes(v):
-    timestamp(v.get("generated_at"))
+    generated = timestamp(v.get("generated_at"))
+    if v.get("started_at") is not None:
+        started = timestamp(v["started_at"])
+        try:
+            expected, _ = market_session(started)
+        except ValueError as e:
+            raise Rejected("market calendar coverage not verified") from e
+        if started > generated or v.get("session") != expected:
+            raise Rejected("quote release session conflicts with collection start")
     if v.get("v") != 2 or not isinstance(v.get("quotes"), dict):
         raise Rejected("invalid quote release")
     count = len(v["quotes"])
@@ -81,10 +98,17 @@ def validate_source_day_progress(new, old):
     previous, current = old.get("quotes"), new.get("quotes")
     if not isinstance(previous,dict) or not isinstance(current,dict):
         return
+    older = unknown = 0
     for sym in previous.keys() & current.keys():
         before, after = source_day(previous[sym]), source_day(current[sym])
-        if before is not None and (after is None or after < before):
-            raise Rejected("quote release would regress an observed source day")
+        if before is not None:
+            if after is None:
+                unknown += 1
+            elif after < before:
+                older += 1
+    if older or unknown:
+        raise Rejected("quote release would regress an observed source day",
+                       {"known_day_regressions": older, "unknown_day_regressions": unknown})
 
 
 def validate_status(v):
@@ -237,14 +261,19 @@ def publish(inputs, url, wait=time.sleep, attempts=4, snapshot_dir=None):
                     export_snapshot(out, snapshot_dir)
                 print(f"published (attempt {attempt})")
                 return 0
-        except (Rejected, ValueError, TypeError, KeyError):
-            print("feed transaction rejected; no publication", file=sys.stderr)
+        except (Rejected, ValueError, TypeError, KeyError) as exc:
+            category = diagnostic.REASONS.get(str(exc), "other_validation") if isinstance(exc, Rejected) else "invalid_input"
+            data = diagnostic.normalized(category, getattr(exc, "counts", None))
+            print("feed transaction rejected; no publication; " + json.dumps(data, sort_keys=True), file=sys.stderr)
+            diagnostic.write_failure(snapshot_dir, data)
             return 2
         except (OSError, subprocess.TimeoutExpired):
             print(f"read/publish attempt {attempt} failed; retrying with fresh lease", file=sys.stderr)
             if attempt < attempts:
                 wait(attempt * 5)
-    print("publish failed after retries; no unsafe fallback", file=sys.stderr)
+    data = diagnostic.normalized("git_or_io_retries_exhausted")
+    print("publish failed after retries; no unsafe fallback; " + json.dumps(data, sort_keys=True), file=sys.stderr)
+    diagnostic.write_failure(snapshot_dir, data)
     return 1
 
 

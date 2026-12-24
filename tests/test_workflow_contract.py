@@ -14,6 +14,8 @@ class WorkflowContract(unittest.TestCase):
         self.assertLess(y.index("group: quotes-loop"),y.index("reserve_guard.py reserve"))
         self.assertIn('rm -f feed/latest.json feed/market_hist.json feed/status.json',y)
         self.assertIn("PUBLISHED_SNAPSHOT_DIR",y)
+        self.assertEqual(y.count("calendar_open=$(python3 collectors/market_calendar.py)"),2)
+        self.assertLess(y.index("calendar_open=$(python3 collectors/market_calendar.py)"),y.index("python collectors/quotes_feed.py"))
     def test_map_uses_same_safe_publisher(self):
         y=(ROOT/".github/workflows/map-feed.yml").read_text()
         self.assertIn("collectors/publish_feed.sh feed/map.json",y)

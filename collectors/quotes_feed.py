@@ -19,9 +19,9 @@ from datetime import date, datetime, timezone
 
 import requests
 import yfinance as yf
-from zoneinfo import ZoneInfo
 
 import market_scan
+from market_calendar import session as market_session, regular_close
 from publish_feed import history_dates
 
 INDICES = {
@@ -146,18 +146,7 @@ def yahoo_batch(symbols, chunk=400):
 
 
 def session_ny():
-    ny = NOW.astimezone(ZoneInfo("America/New_York"))
-    if ny.weekday() >= 5:
-        return "closed", ny
-    hm = ny.hour * 60 + ny.minute
-    if 240 <= hm < 570:
-        return "pre", ny
-    if 570 <= hm < 960:
-        return "regular", ny
-    if 960 <= hm < 1200:
-        return "post", ny
-    return "closed", ny
-
+    return market_session(NOW)
 
 def load_hist():
     repo = os.environ.get("GITHUB_REPOSITORY", "Evgeny-dokad/georadar-feed")
@@ -177,6 +166,7 @@ def main():
     t0 = time.time()
     os.makedirs("feed", exist_ok=True)
     sess, ny = session_ny()
+    today_close = regular_close(ny)
     scan = market_scan.scan()
     scan_received_at = utcnow()
     errors.extend(market_scan.notes)
@@ -196,8 +186,8 @@ def main():
         y = yq.get(sym)
         if y:
             try:
-                if date.fromisoformat(y["date"]) > ny.date():
-                    errors.append("yahoo source date: future bar")
+                if date.fromisoformat(y["date"]) > ny.date() or (y["date"] == ny.date().isoformat() and today_close is None):
+                    errors.append("yahoo source date: future or closed-day bar")
                     continue
             except (ValueError, TypeError):
                 errors.append("yahoo source date: malformed bar")
