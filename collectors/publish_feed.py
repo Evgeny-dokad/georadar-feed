@@ -20,9 +20,11 @@ from datetime import date, datetime, timezone
 if __package__:
     from . import publish_diagnostics as diagnostic
     from .market_calendar import session as market_session
+    from .fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
 else:
     import publish_diagnostics as diagnostic
     from market_calendar import session as market_session
+    from fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
 
 FILES = {"latest.json", "status.json", "market_hist.json", "map.json"}
 
@@ -72,6 +74,10 @@ def validate_quotes(v):
     digest = hashlib.sha256(json.dumps(v["quotes"], sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
     if not isinstance(release, dict) or not isinstance(release.get("id"), str) or release.get("digest") != digest:
         raise Rejected("invalid quote release digest")
+    try:
+        validate_fx_release(v)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise Rejected("invalid optional FX envelope") from e
     for q in v["quotes"].values():
         val = q.get("price") if isinstance(q, dict) else None
         if type(val) not in (float, int) or not math.isfinite(val) or val <= 0:
@@ -115,6 +121,10 @@ def validate_status(v):
     timestamp(v.get("generated_at"))
     if v.get("v") != 1 or type(v.get("collect_ok")) is not bool:
         raise Rejected("invalid status")
+    try:
+        validate_status_fx(v)
+    except ValueError as e:
+        raise Rejected("invalid optional FX status digest") from e
 
 
 def history_dates(obj):
@@ -162,6 +172,10 @@ def choose_update(old_dir, inputs):
         validate_quotes(latest)
         if stat is None or not stat["collect_ok"] or stat.get("publish_ok") is False or stat["generated_at"] != latest["generated_at"] or stat.get("n_quotes") != latest.get("n_quotes") or stat.get("status") != latest.get("status"):
             raise Rejected("quote/status generation mismatch")
+        try:
+            validate_fx_pair(latest, stat)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise Rejected("FX release/status mismatch") from e
         previous = old.get("latest.json")
         if previous is not None:
             old_at, new_at = timestamp(previous.get("generated_at")), timestamp(latest["generated_at"])
@@ -178,6 +192,10 @@ def choose_update(old_dir, inputs):
         existing = old.get("latest.json")
         if not existing or existing.get("generated_at") != stat["generated_at"]:
             raise Rejected("success status without matching quote payload")
+        try:
+            validate_fx_pair(existing, stat)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise Rejected("FX release/status mismatch") from e
     if history is not None:
         if latest is None:
             raise Rejected("history cannot publish without complete quote release")

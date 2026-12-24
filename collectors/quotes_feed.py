@@ -27,6 +27,7 @@ import yfinance as yf
 import market_scan
 from market_calendar import NY, session as market_session, regular_close
 from publish_feed import history_dates
+from fx_contract import boi_record, fx_digest, check_boi
 
 INDICES = {
     "Nasdaq": "^IXIC", "S&P 500": "^GSPC",
@@ -153,13 +154,11 @@ def usdils():
     fx = {}
     try:
         r = requests.get("https://boi.org.il/PublicApi/GetExchangeRates", timeout=15)
-        for x in r.json().get("exchangeRates", []):
-            if x.get("key") == "USD":
-                fx["boi"] = {"price": x.get("currentExchangeRate"),
-                             "chg_pct": x.get("currentChange"),
-                             "ts": x.get("lastUpdate"), "received_at": utcnow(), "source_at": x.get("lastUpdate"),
-                             "src": "Bank of Israel (שער יציג)",
-                             "url": "https://www.boi.org.il/en/economic-roles/financial-markets/exchange-rates/"}
+        r.raise_for_status()
+        rows = [x for x in r.json().get("exchangeRates", []) if isinstance(x, dict) and x.get("key") == "USD"]
+        if len(rows) != 1:
+            raise ValueError("missing or conflicting BoI USD rate")
+        fx["boi"] = boi_record(rows[0], utcnow())
     except Exception as e:  # noqa: BLE001
         errors.append(f"boi: {type(e).__name__}")
     try:
@@ -423,6 +422,21 @@ def main():
     etfs = batch_changes(ETFS)
     fx = usdils()
     finished = utcnow()
+    # FX enrichment never blocks otherwise valid equity collection. Do not bind
+    # a malformed optional object, and do not report it as an admitted official rate.
+    had_fx = bool(fx)
+    for key in list(fx):
+        try:
+            if key not in ("boi", "market") or not isinstance(fx[key], dict):
+                raise ValueError("unknown FX object")
+            fx_digest(fx[key])  # finite JSON only
+            if key == "boi":
+                check_boi(fx[key], finished)
+        except (TypeError, ValueError, OverflowError):
+            errors.append(f"{'boi' if key == 'boi' else 'yahoo'} FX: invalid optional record")
+            del fx[key]
+    if had_fx and not fx:
+        missing.append("USDILS")
     feed = {
         "v": 2,
         "generated_at": finished, "started_at": ts,
@@ -458,6 +472,11 @@ def main():
                if os.environ.get("GITHUB_RUN_ID") else None)
     status = {"v": 1, "status": feed["status"], "collect_ok": ok, "publish_ok": True, "generated_at": finished, "n_quotes": len(quotes),
               "errors": errors, "diagnostics": diag, "run_url": run_url}
+    if ok:
+        # Stock digest is unchanged; optional FX content has its own digest
+        # and exact matching successful status. Failed status authenticates no FX.
+        feed["release"]["fx_digest"] = fx_digest(fx)
+        status["fx_digest"] = feed["release"]["fx_digest"]
     with open("feed/status.json", "w", encoding="utf-8") as f:
         json.dump(status, f, ensure_ascii=False, separators=(",", ":"))
     if not ok:
