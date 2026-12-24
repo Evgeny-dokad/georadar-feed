@@ -6,6 +6,7 @@ replaced, and independent files are copied from the latest leased tree.
 No secrets or remote command error text are printed.
 """
 import json
+from copy import deepcopy
 import hashlib
 import math
 import os
@@ -19,10 +20,10 @@ from datetime import date, datetime, timezone
 
 if __package__:
     from . import publish_diagnostics as diagnostic
-    from .market_calendar import session as market_session
+    from .market_calendar import NY, session as market_session
 else:
     import publish_diagnostics as diagnostic
-    from market_calendar import session as market_session
+    from market_calendar import NY, session as market_session
 
 FILES = {"latest.json", "status.json", "market_hist.json", "map.json"}
 
@@ -111,6 +112,101 @@ def validate_source_day_progress(new, old):
                        {"known_day_regressions": older, "unknown_day_regressions": unknown})
 
 
+def retention_payload(new, stat, old):
+    """Derive per-lease payload from *unmodified* valid collector output.
+
+    Only overlapping observations with a known prior source day may be
+    retained. Source, receipt, price and session are never restamped; the
+    original kind is preserved in retained_kind, not exposed as current.
+    A derived release cannot pretend to satisfy fresh coverage with old rows.
+    """
+    previous, current = old.get("quotes"), new["quotes"]
+    if not isinstance(previous, dict):
+        return new, stat
+    reasons = {}
+    for sym in previous.keys() & current.keys():
+        before, after = source_day(previous[sym]), source_day(current[sym])
+        if before is not None and (after is None or after < before):
+            reasons[sym] = "source_day_unknown" if after is None else "source_day_regression"
+    if not reasons:
+        return new, stat
+    counts = {
+        "known_day_regressions": sum(v == "source_day_regression" for v in reasons.values()),
+        "unknown_day_regressions": sum(v == "source_day_unknown" for v in reasons.values()),
+    }
+    # Historical/minimal payloads have no reliable collection session or
+    # eligible universe. Keep the original fail-closed guard in that case.
+    diag = new.get("diagnostics")
+    if not isinstance(diag, dict) or new.get("started_at") is None:
+        raise Rejected("quote release would regress an observed source day", counts)
+    eligible = diag.get("eligible")
+    minimum = diag.get("min_coverage")
+    if type(eligible) is not int or eligible <= 0 or type(minimum) is not int or minimum < max(3000, (eligible * 8 + 9) // 10):
+        raise Rejected("quote release would regress an observed source day", counts)
+    genuine = {sym: q for sym, q in current.items() if sym not in reasons}
+    session, ny = market_session(timestamp(new["started_at"]))
+    today = ny.date().isoformat()
+    current_bars = sum(q.get("kind") == "current" and source_day(q) == today for q in genuine.values())
+    # Preserve both collector-universe and previous-release coverage guards.
+    if len(genuine) < minimum or len(genuine)*5 < len(previous)*4 or (session == "regular" and current_bars < 3000):
+        raise Rejected("quote release would regress an observed source day", counts)
+    out, status = deepcopy(new), deepcopy(stat)
+    for sym, reason in reasons.items():
+        row = deepcopy(previous[sym])
+        try:
+            received = timestamp(row.get("received_at"))
+            day = source_day(row)
+            if row.get("retained") is True:
+                if row.get("kind") != "retained" or row.get("retained_reason") not in ("source_day_regression", "source_day_unknown"):
+                    raise Rejected("quote release would regress an observed source day", counts)
+                original_kind = row.get("retained_kind")
+            else:
+                if any(k in row for k in ("retained", "retained_kind", "retained_reason")):
+                    raise Rejected("quote release would regress an observed source day", counts)
+                original_kind = row.get("kind")
+            if (not day or received >= timestamp(new["generated_at"])
+                or day > received.astimezone(NY).date().isoformat()
+                or row.get("t") != sym
+                or row.get("src") != "Yahoo Finance (batch, delayed)"
+                or row.get("url") != f"https://finance.yahoo.com/quote/{sym}"
+                or original_kind not in ("current", "close")
+                or (original_kind == "current" and day != received.astimezone(NY).date().isoformat())
+                or sym in out.get("missing", [])):
+                raise Rejected("quote release would regress an observed source day", counts)
+        except (Rejected, ValueError, TypeError):
+            raise Rejected("quote release would regress an observed source day", counts)
+        row.update(kind="retained", retained_kind=original_kind, retained=True, retained_reason=reason)
+        out["quotes"][sym] = row
+    out["n_quotes"] = len(out["quotes"])
+    out["n_current"] = current_bars
+    n_yahoo = sum(source_day(q) is not None for q in genuine.values())
+    out["diagnostics"].update(yahoo_quotes=n_yahoo, nasdaq_fallback_quotes=len(genuine)-n_yahoo,
+        current_bar_count=current_bars, genuine_quote_count=len(genuine), retained_count=len(reasons),
+        **counts)
+    notice = "retained-source-day: overlapping older or undated observations excluded from current coverage"
+    out["errors"] = list(out.get("errors", [])) + [notice]
+    out["status"] = "degraded"
+    out["release"]["candidate_digest"] = new["release"]["digest"]
+    out["release"]["digest"] = hashlib.sha256(json.dumps(out["quotes"], sort_keys=True,
+        separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+    status.update(status="degraded", n_quotes=out["n_quotes"], errors=out["errors"],
+                  diagnostics=out["diagnostics"])
+    validate_quotes(out)
+    return out, status
+
+
+def write_derived(directory, latest, stat):
+    if directory is None:
+        raise Rejected("quote release would regress an observed source day")
+    directory.mkdir()
+    inputs = {}
+    for name, obj in (("latest.json", latest), ("status.json", stat)):
+        path = directory / name
+        path.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        inputs[name] = path
+    return inputs
+
+
 def validate_status(v):
     timestamp(v.get("generated_at"))
     if v.get("v") != 1 or type(v.get("collect_ok")) is not bool:
@@ -143,7 +239,7 @@ def validate_history(new, old):
         raise Rejected("history writes paused pending aligned source dates")
 
 
-def choose_update(old_dir, inputs):
+def choose_update(old_dir, inputs, derived_dir=None):
     """Plan updates for one snapshot. Nothing is written until all validate."""
     new = {n: read(p) for n, p in inputs.items()}
     old = {n: read(old_dir / n) for n in FILES if (old_dir / n).exists()}
@@ -160,12 +256,18 @@ def choose_update(old_dir, inputs):
             latest = stat = history = None
     if latest is not None:
         validate_quotes(latest)
+        if any("retained" in q or "retained_kind" in q or "retained_reason" in q or q.get("kind") == "retained" for q in latest["quotes"].values()) or "candidate_digest" in latest["release"]:
+            raise Rejected("invalid quote release")
         if stat is None or not stat["collect_ok"] or stat.get("publish_ok") is False or stat["generated_at"] != latest["generated_at"] or stat.get("n_quotes") != latest.get("n_quotes") or stat.get("status") != latest.get("status"):
             raise Rejected("quote/status generation mismatch")
         previous = old.get("latest.json")
         if previous is not None:
             old_at, new_at = timestamp(previous.get("generated_at")), timestamp(latest["generated_at"])
-            if new_at > old_at:
+            if new_at >= old_at:
+                original = latest
+                latest, stat = retention_payload(latest, stat, previous)
+                if latest is not original:
+                    selected.update(write_derived(derived_dir, latest, stat))
                 validate_source_day_progress(latest, previous)
             if new_at > old_at and isinstance(previous.get("quotes"), dict) and len(latest["quotes"]) * 5 < len(previous["quotes"]) * 4:
                 raise Rejected("quote release loses substantial previous coverage")
@@ -238,7 +340,7 @@ def publish(inputs, url, wait=time.sleep, attempts=4, snapshot_dir=None):
                 old, out = d / "old", d / "out"
                 git(["clone", "-q", "--depth", "1", "-b", "feed", url, str(old)])
                 lease = git(["rev-parse", "HEAD"], old)
-                selected = choose_update(old, inputs)
+                selected = choose_update(old, inputs, d / "derived")
                 if not selected:
                     if snapshot_dir:
                         export_snapshot(old, snapshot_dir)
