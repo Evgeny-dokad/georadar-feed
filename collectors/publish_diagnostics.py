@@ -8,6 +8,7 @@ REASONS = {
     "nonfinite JSON": "invalid_json",
     "feed must be an object": "invalid_json",
     "invalid quote release": "invalid_quotes",
+    "invalid quote quarantine": "invalid_quotes",
     "market calendar coverage not verified": "market_calendar_unverified",
     "quote release session conflicts with collection start": "calendar_session_mismatch",
     "incomplete quote release": "incomplete_quotes",
