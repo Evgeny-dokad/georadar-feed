@@ -1,6 +1,6 @@
 # DATA-07 — standalone official daily US10Y proof (disabled)
  
-`python -m collectors.fred_dgs10` is an opt-in, stdout-only collector; no workflow, schedule, publisher, database, or terminal binding has been changed. It needs no account, API key, or new dependency. Its diagnostic output is NOT a price or execution quote. A successful result identifies DGS10, percent per annum, observation date, H.15 release date (not a claimed first FRED vintage date), actual receipt time, canonical sources and SHA-256 of both fetched responses. It cannot imply LIVE.
+`python -m collectors.fred_dgs10` is an opt-in, stdout-only collector; no workflow, schedule, publisher, database, or terminal binding has been changed. It needs no account, API key, or new dependency. Its diagnostic output is NOT a price or execution quote. A successful result identifies DGS10, percent per annum, observation date, the release date of the retrieved H.15 edition (neither the original publication date of the DGS10 observation nor its first FRED vintage date), actual receipt time, canonical sources and SHA-256 of both fetched responses. It cannot imply LIVE.
 
 Public source contract: [FRED DGS10](https://fred.stlouisfed.org/series/DGS10) identifies nominal 10-year Treasury constant maturity, daily percent. [Federal Reserve H.15](https://www.federalreserve.gov/releases/h15/) distinguishes release date from preceding observation dates and distinguishes nominal from inflation-indexed rates. The documented release schedule is not used as a fabricated timestamp.
 
