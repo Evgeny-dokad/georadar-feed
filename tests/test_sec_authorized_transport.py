@@ -214,8 +214,21 @@ class AuthorizedTransport(unittest.TestCase):
         r,row=self._header("13F-HR")
         self.opener.open.side_effect=[Response(COVER,FOLDER+"primary_doc.xml","application/xml"),Response(TABLE,FOLDER+"infotable.xml","text/xml")]
         result=self.client.preview_13f(cik=CIK,accession=ACC,form="13F-HR",header_receipt=r,normalized_header=row,cover_filename="primary_doc.xml",table_filename="infotable.xml")
-        self.assertEqual(result["reported_entry_count"],2);self.assertNotIn("holdings",result);self.assertNotIn("111111111",str(result))
+        self.assertEqual(result["reported_entry_count"],2);self.assertEqual(result["filer_cik"],row["cik"]);self.assertNotIn("issuer_cik",result);self.assertNotIn("holdings",result);self.assertNotIn("111111111",str(result))
         self.assertEqual(len(result["transport_receipts"]),3)
+
+    def test_13f_public_filer_cik_not_inferred_from_path_or_ticker(self):
+        r,row=self._header("13F-HR")
+        params=dict(cik=CIK,accession=ACC,form="13F-HR",header_receipt=r,
+                    normalized_header=row,cover_filename="primary_doc.xml",table_filename="infotable.xml")
+        for bad in [{**row,"cik":"0000123457"},{**row,"sec_meta":{**row["sec_meta"],"role":"issuer"}},{k:v for k,v in row.items() if k!="cik"}]:
+            self.opener.reset_mock()
+            with self.assertRaises(ValueError):
+                self.client.preview_13f(**{**params,"normalized_header":bad})
+            self.opener.open.assert_not_called()
+        self.opener.open.side_effect=[Response(COVER.replace(b"0000123456",b"0000123457"),FOLDER+"primary_doc.xml","application/xml"),Response(TABLE,FOLDER+"infotable.xml","text/xml")]
+        with self.assertRaises(ValueError):
+            self.client.preview_13f(**params)
 
     def test_bad_receipt_or_header_and_xml_path_fail_before_fetch(self):
         r,row=self._header()

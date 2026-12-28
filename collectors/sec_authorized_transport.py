@@ -276,6 +276,6 @@ class SecClient:
         result = ownership.normalize_13f(normalized_header, c._raw, t._raw, cover_url=c.url, table_url=t.url,
                                          cover_received_at=c.received_at, table_received_at=t.received_at, now=_now())
         return {"schema": result["schema"], "transport_preview": True, "accession": accession, "form": form,
-                "report_period": result["report_period"], "filing_date": result["filing_date"],
+                "filer_cik": result["filer_cik"], "report_period": result["report_period"], "filing_date": result["filing_date"],
                 "coverage_complete": False, "reported_entry_count": len(result["holdings"]),
                 "transport_receipts": [header_receipt.metadata(), c.metadata(), t.metadata()]}
