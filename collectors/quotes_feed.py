@@ -44,6 +44,7 @@ ETFS = ["QTUM", "UFO", "ITA", "SOXX", "IGV", "CIBR", "BOTZ", "URA", "REMX",
 # VIX, yield proxies, currency index and commodity futures are not assumed
 # to have this calendar or comparable daily sessions.
 CASH_INDEX_SYMBOLS = frozenset(("^IXIC", "^GSPC", "^DJI", "^RUT", "^SOX"))
+NONCASH_INDEX_SYMBOLS = frozenset(INDICES.values()) - CASH_INDEX_SYMBOLS
 NOW = datetime.now(timezone.utc)
 missing, errors = [], []
 
@@ -101,16 +102,44 @@ def batch_changes(symbols):
                          auto_adjust=False, group_by="ticker", threads=True)
     except Exception as e:  # noqa: BLE001
         errors.append(f"yahoo batch: {type(e).__name__}")
-        missing.extend(s for s in symbols if s in CASH_INDEX_SYMBOLS)
+        missing.extend(s for s in symbols if s in CASH_INDEX_SYMBOLS or s in NONCASH_INDEX_SYMBOLS)
         return out
     for s in symbols:
         try:
             c = df[s]["Close"].dropna()
             exact_index = s in CASH_INDEX_SYMBOLS
-            if len(c) < (1 if exact_index else 2):
+            reported_index = s in NONCASH_INDEX_SYMBOLS
+            if len(c) < (1 if exact_index or reported_index else 2):
                 missing.append(s)
                 continue
             received_at = utcnow()
+            if reported_index:
+                # These existing provider instruments do not share a proven
+                # cash-equity session calendar. Preserve their own daily date
+                # label and receipt, not a market timestamp or 1d/5d return.
+                receipt = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+                if receipt.utcoffset() is None:
+                    raise ValueError("missing reported index receipt timezone")
+                receipt_day = receipt.astimezone(timezone.utc).date()
+                prior = None
+                for stamp in c.index:
+                    if not isinstance(stamp, datetime) or stamp.hour or stamp.minute or stamp.second or stamp.microsecond:
+                        raise ValueError("invalid provider daily label")
+                    day = stamp.date()  # no conversion to the US cash calendar
+                    if day > receipt_day or prior is not None and day <= prior:
+                        raise ValueError("invalid provider date sequence")
+                    prior = day
+                last = c.iloc[-1]
+                if not isinstance(last, Real) or isinstance(last, bool) or not math.isfinite(last) or round(float(last), 4) <= 0:
+                    raise ValueError("invalid reported index value")
+                label = prior.isoformat()
+                out[s] = {"v": round(float(last), 4), "received_at": received_at,
+                          "source_at": label, "source_at_kind": "bar_date", "bar_date": label, "date": label,
+                          "src": "Yahoo Finance (daily bars, reported; session unverified, not real-time)",
+                          "url": f"https://finance.yahoo.com/quote/{s}", "chg": None,
+                          "bar_state": "provider_daily_bar_unverified_session",
+                          "return_basis": "unavailable_unverified_session_calendar"}
+                continue
             if exact_index:
                 # Daily labels, not actual market timestamps. Require the
                 # existing cash calendar and the actual receipt's ET day.
@@ -166,7 +195,7 @@ def batch_changes(symbols):
 
 
 def index_changes(ny):
-    """Existing daily-bar batch, with explicit cash-index source passports."""
+    """Existing daily batch: cash-session passports or unverified references."""
     raw = batch_changes(list(INDICES.values()))
     indices = {}
     for name, symbol in INDICES.items():

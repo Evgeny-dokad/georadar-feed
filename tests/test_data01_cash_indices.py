@@ -44,9 +44,16 @@ class Data01CashIndexTest(unittest.TestCase):
                 self.assertEqual(x["return_basis"], "delayed_current_daily_aggregate_vs_prior_daily_bar")
                 self.assertFalse(any(k in x for k in ("ts", "session", "kind", "live")))
             else:
-                # Non-equity-calendar proxies stay unchanged. No guessed
-                # regular-session basis for VIX, yields, currencies or futures.
-                self.assertNotIn("bar_state", x); self.assertNotIn("return_basis", x)
+                # Different/unproved session calendars: preserve the exact
+                # provider date/value/receipt, with no guessed 1d/5d horizon.
+                self.assertEqual(x["v"],125); self.assertEqual(x["source_at"],DAY)
+                self.assertEqual(x["bar_date"],DAY); self.assertEqual(x["received_at"],RECEIPT)
+                self.assertEqual(x["bar_state"],"provider_daily_bar_unverified_session")
+                self.assertEqual(x["return_basis"],"unavailable_unverified_session_calendar")
+                self.assertEqual(x["url"],"https://finance.yahoo.com/quote/"+symbol)
+                self.assertIn("session unverified",x["src"]); self.assertIn("not real-time",x["src"])
+                self.assertIsNone(x["chg"]); self.assertNotIn("chg5",x)
+                self.assertFalse(any(k in x for k in ("ts","session","kind","live")))
         self.assertEqual(missing, []); self.assertEqual(errors, [])
 
     def test_missing_sessions_do_not_become_returns(self):
@@ -107,8 +114,59 @@ class Data01CashIndexTest(unittest.TestCase):
             raise RuntimeError("synthetic provider failure")
         out, missing, errors, calls = self.result(bad)
         self.assertEqual(out,{})
-        self.assertTrue(CASH.issubset(set(missing)))
+        self.assertEqual(set(q.INDICES.values()),set(missing))
         self.assertTrue(errors); self.assertEqual(len(calls),1)
+
+
+    def test_noncash_reported_value_survives_unknown_session_no_horizon(self):
+        def one(symbols, **kwargs):
+            rows=provider(symbols, **kwargs)
+            # A reported date that the equity calendar closes is not used
+            # as evidence of a trade or session; keep its source label only.
+            rows["^VIX"]["Close"]=Series([17.25],["2026-12-25"])
+            rows["^TNX"]["Close"]=Series([4.125],["2026-12-24"])
+            rows["DX-Y.NYB"]["Close"]=Series([100.25],["2026-12-27"])
+            rows["GC=F"]["Close"]=Series([2000,2100],["2026-12-18",DAY])
+            rows["BZ=F"]["Close"]=Series([75,80],["2026-12-22",DAY])
+            return rows
+        out, missing, _, calls=self.result(one)
+        self.assertEqual(len(calls),1)
+        for name,value,label in [("VIX",17.25,"2026-12-25"),("US10Y",4.125,"2026-12-24"),("DXY",100.25,"2026-12-27"),
+                                 ("Gold",2100,DAY),("Brent",80,DAY)]:
+            with self.subTest(name=name):
+                x=out[name]
+                self.assertEqual(x["v"],value); self.assertEqual(x["bar_date"],label)
+                self.assertEqual(x["source_at"],label); self.assertEqual(x["received_at"],RECEIPT)
+                self.assertIsNone(x["chg"]); self.assertNotIn("chg5",x)
+                self.assertEqual(x["bar_state"],"provider_daily_bar_unverified_session")
+                self.assertEqual(x["return_basis"],"unavailable_unverified_session_calendar")
+        self.assertFalse((set(q.INDICES.values())-CASH) & set(missing))
+
+    def test_noncash_invalid_labels_and_value_refused_without_cash_calendar(self):
+        for dates,values in [([DAY,"2026-12-29"],[17,18]),([DAY,DAY],[17,18]),
+                             ([DAY,"2026-12-24"],[17,18]),([DAY+"T14:00:00"],[17]),
+                             ([DAY],["17"]),([DAY],[True]),([DAY],[float("inf")]),([DAY],[0])]:
+            def bad(symbols, **kwargs):
+                rows=provider(symbols,**kwargs)
+                rows["^VIX"]["Close"]=Series(values,dates)
+                return rows
+            with self.subTest(dates=dates,values=values):
+                out, missing, _, _=self.result(bad)
+                self.assertNotIn("VIX",out); self.assertIn("^VIX",missing)
+
+    def test_noncash_daily_label_not_shifted_to_cash_timezone(self):
+        def aware(symbols, **kwargs):
+            rows=provider(symbols,**kwargs)
+            rows["GC=F"]["Close"]=Series([2100],["2026-12-28T00:00:00+09:00"])
+            return rows
+        out,_,_,_=self.result(aware)
+        self.assertEqual(out["Gold"]["source_at"],DAY)
+        self.assertEqual(out["Gold"]["received_at"],RECEIPT)
+        self.assertIsNone(out["Gold"]["chg"])
+        # The existing ETF path is unchanged in this independent branch.
+        with patch.object(q,"utcnow",return_value=RECEIPT),patch.object(q.yf,"download",side_effect=provider,create=True):
+            etf=q.batch_changes(["XLF"])["XLF"]
+        self.assertEqual(etf["chg"],4.167);self.assertEqual(etf["chg5"],25)
 
 
 if __name__ == "__main__":
