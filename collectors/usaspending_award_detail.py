@@ -42,6 +42,36 @@ def money(v):
         raise ValueError("money")
     return format(d.quantize(decimal.Decimal(".01")), "f")
 
+def period_dates(row, received):
+    """Preserve source dates without converting a legacy local time to an instant."""
+    period = row.get("period_of_performance")
+    if period is None:
+        return None
+    if not isinstance(period, dict):
+        raise ValueError("performance period")
+    result = {}
+    for key in ("start_date", "end_date", "potential_end_date", "last_modified_date"):
+        value = period.get(key)
+        if value is None:
+            result[key] = None
+            continue
+        if not isinstance(value, str) or not re.fullmatch(
+                r"\d{4}-\d\d-\d\d(?: \d\d:\d\d:\d\d)?", value):
+            raise ValueError("performance date")
+        if len(value) > 10:
+            dt.datetime.fromisoformat(value)
+            if key != "last_modified_date" and value[10:] != " 00:00:00":
+                raise ValueError("non-midnight performance date")
+        day = dt.date.fromisoformat(value[:10])
+        if key == "last_modified_date" and day > received.astimezone(dt.timezone.utc).date():
+            raise ValueError("future modification date")
+        result[key] = value
+    dates = [result[k][:10] for k in ("start_date", "end_date", "potential_end_date") if result[k] is not None]
+    if dates != sorted(dates):
+        raise ValueError("conflicting performance period")
+    return result
+
+
 def preview_detail(raw, *, endpoint, expected_award_id, received_at, now):
     if not isinstance(expected_award_id, str) or not ID.fullmatch(expected_award_id) or endpoint != ROOT + expected_award_id + "/":
         raise ValueError("request identity")
@@ -51,7 +81,7 @@ def preview_detail(raw, *, endpoint, expected_award_id, received_at, now):
     if received > clock(now):
         raise ValueError("future receipt")
     row = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_float=decimal.Decimal, parse_constant=invalid)
-    if not isinstance(row, dict) or row.get("category") != "contract" or row.get("type") not in ("A", "B", "C", "D"):
+    if not isinstance(row, dict) or row.get("_demo") is True or row.get("_synthetic") is True or row.get("category") != "contract" or row.get("type") not in ("A", "B", "C", "D"):
         raise ValueError("contract type")
     piid = row["piid"]
     if row.get("generated_unique_award_id") != expected_award_id or not isinstance(piid, str) or not PIID.fullmatch(piid) or not expected_award_id.startswith("CONT_AWD_" + piid + "_"):
@@ -67,6 +97,8 @@ def preview_detail(raw, *, endpoint, expected_award_id, received_at, now):
     if psc not in ("7510", "6515"):
         raise ValueError("outside civilian pilot")
     recipient = row["recipient"]
+    if recipient.get("_demo") is True or recipient.get("_synthetic") is True:
+        raise ValueError("synthetic recipient")
     name = recipient["recipient_name"]
     uei = recipient.get("recipient_uei")
     if not isinstance(name, str) or not name.strip() or len(name) > 200 or any(ord(c) < 32 or c in "<>" for c in name):
@@ -86,6 +118,9 @@ def preview_detail(raw, *, endpoint, expected_award_id, received_at, now):
             "recipient_name_reported": name, "recipient_uei_reported": uei,
             "contract_type_reported": row["type"], "signed_date": signed,
             "publication_date": None, "currency": "USD", "source_amounts": values,
+            "civilian_scope": {"awarding_agency_code": "088", "funding_agency_code": "088",
+                                "psc_reported": psc, "recipient_scope": "prime_award_recipient"},
+            "period_of_performance_reported": period_dates(row, received),
             "url": "https://www.usaspending.gov/award/" + expected_award_id,
             "source_endpoint": endpoint, "received_at": received_at,
             "raw_sha256": hashlib.sha256(raw).hexdigest(),
