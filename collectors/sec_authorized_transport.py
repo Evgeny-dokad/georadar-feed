@@ -59,6 +59,9 @@ def _user_agent(identity, contact, confirmed):
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Refuse before issuing a second request. No same-host exceptions.
+        # urllib has not entered our response context on this path.
+        if fp is not None:
+            fp.close()
         _fail("redirect")
 
 

@@ -147,8 +147,10 @@ class AuthorizedTransport(unittest.TestCase):
         self.assertEqual(self.opener.open.call_count,1)
 
     def test_redirect_handler_rejects_before_follow(self):
+        fp=io.BytesIO(b"redirect body")
         with self.assertRaisesRegex(t.SecTransportError,"redirect"):
-            t._NoRedirect().redirect_request(Request(CURL),None,302,"redirect",{},SURL)
+            t._NoRedirect().redirect_request(Request(CURL),fp,302,"redirect",{},SURL)
+        self.assertTrue(fp.closed)
         self.opener.open.side_effect=[Response(b"{}",SURL,"application/json")]
         with self.assertRaisesRegex(t.SecTransportError,"redirect"): self.company()
         self.assertEqual(self.opener.open.call_count,1)
