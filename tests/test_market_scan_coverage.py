@@ -23,7 +23,7 @@ class MarketScanCoverageTest(unittest.TestCase):
     def test_large_partial_screener_uses_existing_directory_and_deduplicates(self):
         source_rows = [screen(f"X{i}") for i in range(3001)]
         with patch.object(m, "fetch", side_effect=[source_rows, [], [screen("AMEX")]]) as fetch, \
-             patch.object(m, "symdir", return_value=[listed("X0"), listed("NY1"), listed("NY1")]) as directory:
+             patch.object(m, "symdir", return_value=[listed("X0", "nasdaq"), listed("NY1"), listed("NY1")]) as directory:
             rows = m.scan()
         self.assertEqual(fetch.call_count, 3)
         directory.assert_called_once_with()
@@ -87,6 +87,58 @@ class MarketScanCoverageTest(unittest.TestCase):
             self.assertEqual(m.symdir(), [])
         self.assertEqual(get.call_count, 2)
         self.assertTrue(any(x.startswith("symbol directory nasdaqlisted.txt:") for x in m.notes))
+
+    def test_unknown_flags_and_exchange_are_not_admitted(self):
+        stats = {}
+        hdr = "ACT Symbol|Security Name|ETF|Test Issue|Exchange"
+        text = hdr + "\nGOOD|Good Corp|N|N|N\nBAD|Bad Corp||N|N\nBAD2|Bad Two|N|?|N\nBAD3|Bad Three|N|N|?\nETF|Fund|Y|N|N\nTEST|Test Corp|N|Y|N\nBAD4|Broken|N|N|N|Extra\nBROKEN\nFile Creation Time: 20261228|"
+        self.assertEqual(m.parse_symdir(text, stats=stats), [listed("GOOD")])
+        self.assertEqual(stats["directory:nyse"]["unknown_flag_rejected"], 2)
+        self.assertEqual(stats["directory:nyse"]["excluded_type"], 2)
+        self.assertEqual(stats["directory:unknown"]["unknown_exchange_rejected"], 1)
+        self.assertEqual(stats["directory:nyse"]["malformed"], 1)
+        self.assertEqual(stats["directory:unknown"]["malformed"], 1)
+        self.assertEqual(stats["directory:nyse"]["type_unverified_admitted"], 1)
+
+    def test_duplicate_columns_and_exact_symbol_fail_closed(self):
+        with self.assertRaises(ValueError):
+            m.parse_symdir("Symbol|Symbol|Security Name|ETF|Test Issue\nA|B|Corp|N|N", "nasdaq")
+        stats = {}
+        text = "Symbol|Security Name|ETF|Test Issue\nBRK.B|Berkshire|N|N\nBAD ..|Bad Corp|N|N\nUPPER|Good Corp|N|N"
+        self.assertEqual([x[0] for x in m.parse_symdir(text, "nasdaq", stats)], ["BRK/B", "UPPER"])
+        self.assertEqual(stats["directory:nasdaq"]["malformed"], 1)
+
+    def test_listing_conflict_is_never_counted_as_unique_coverage(self):
+        with patch.object(m, "fetch", side_effect=[[screen("X"), screen("DUP")], [screen("DUP"), screen("NY")], [screen("AM")]]), \
+             patch.object(m, "symdir", return_value=[listed("DUP", "nasdaq"), listed("X", "nasdaq"), listed("FALL", "nyse")]):
+            rows = m.scan()
+        self.assertEqual([x[0] for x in rows], ["X", "NY", "AM", "FALL"])
+        self.assertEqual(m.coverage["conflicting_tickers"], 1)
+        self.assertEqual(m.coverage["unique_admitted"], 4)
+        self.assertEqual(m.coverage["unique_admitted_by_source_exchange"]["directory:nyse"]["unique_admitted"], 1)
+        self.assertIsNone(m.coverage["market_denominator"])
+        self.assertFalse(m.coverage["complete_market_verified"])
+
+    def test_primary_count_distinguishes_type_and_missing_metadata(self):
+        source_rows = [screen("N"), {"symbol": "NY", "marketCap": "nan", "sector": ""}, {"symbol": "BAD !"}]
+        with patch.object(m, "fetch", side_effect=[source_rows, [screen("B")], [screen("C")]]), \
+             patch.object(m, "symdir", return_value=[]):
+            rows = m.scan()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(m.coverage["sources"]["screener:nasdaq"]["type_unverified_admitted"], 2)
+        self.assertEqual(m.coverage["sources"]["screener:nasdaq"]["missing_market_cap"], 1)
+        self.assertEqual(m.coverage["sources"]["screener:nasdaq"]["missing_sector"], 1)
+        self.assertEqual(m.coverage["sources"]["screener:nasdaq"]["malformed"], 1)
+        self.assertFalse(m.coverage["complete_market_verified"])
+
+    def test_threshold_does_not_establish_a_market_denominator(self):
+        with patch.object(m, "fetch", side_effect=[[screen(f"X{i}") for i in range(2999)], [screen("NY")], [screen("AM")]]), \
+             patch.object(m, "symdir") as directory:
+            self.assertEqual(len(m.scan()), 3001)
+        directory.assert_not_called()
+        self.assertIsNone(m.coverage["market_denominator"])
+        self.assertFalse(m.coverage["complete_market_verified"])
+        self.assertEqual(m.coverage["unique_admitted"], 3001)
 
 
 if __name__ == "__main__":
