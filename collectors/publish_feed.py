@@ -22,10 +22,12 @@ if __package__:
     from . import publish_diagnostics as diagnostic
     from .market_calendar import NY, regular_close, session as market_session
     from .fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
+    from .auxiliary_integrity import validate_aux_pair, validate_aux_status
 else:
     import publish_diagnostics as diagnostic
     from market_calendar import NY, regular_close, session as market_session
     from fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
+    from auxiliary_integrity import validate_aux_pair, validate_aux_status
 
 FILES = {"latest.json", "status.json", "market_hist.json", "map.json"}
 # Internal publisher-owned metadata, NOT accepted from caller, NOT exported
@@ -64,8 +66,20 @@ def timestamp(s):
 def read(path):
     if path.is_symlink() or not path.is_file():
         raise Rejected("invalid feed file")
+    duplicates = False
+    def pairs(items):
+        nonlocal duplicates
+        out = {}
+        for key, value in items:
+            if key in out:
+                duplicates = True
+            out[key] = value
+        return out
     with path.open(encoding="utf-8") as f:
-        obj = json.load(f, parse_constant=lambda _: (_ for _ in ()).throw(Rejected("nonfinite JSON")))
+        obj = json.load(f, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(Rejected("nonfinite JSON")))
+    if duplicates and isinstance(obj, dict) and ("aux_digest" in obj or
+            isinstance(obj.get("release"), dict) and "aux_digest" in obj["release"]):
+        raise Rejected("ambiguous auxiliary JSON")
     if not isinstance(obj, dict):
         raise Rejected("feed must be an object")
     return obj
@@ -329,6 +343,10 @@ def validate_status(v):
         validate_status_fx(v)
     except ValueError as e:
         raise Rejected("invalid optional FX status digest") from e
+    try:
+        validate_aux_status(v)
+    except ValueError as e:
+        raise Rejected("invalid optional auxiliary status digest") from e
 
 
 def history_dates(obj):
@@ -388,6 +406,10 @@ def choose_update(old_dir, inputs, derived_dir=None):
             validate_fx_pair(latest, stat)
         except (TypeError, ValueError, OverflowError) as e:
             raise Rejected("FX release/status mismatch") from e
+        try:
+            validate_aux_pair(latest, stat)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise Rejected("auxiliary release/status mismatch") from e
         previous = old.get("latest.json")
         if previous is not None:
             old_at, new_at = timestamp(previous.get("generated_at")), timestamp(latest["generated_at"])
@@ -418,6 +440,10 @@ def choose_update(old_dir, inputs, derived_dir=None):
             validate_fx_pair(existing, stat)
         except (TypeError, ValueError, OverflowError) as e:
             raise Rejected("FX release/status mismatch") from e
+        try:
+            validate_aux_pair(existing, stat)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise Rejected("auxiliary release/status mismatch") from e
     if history is not None:
         if latest is None:
             raise Rejected("history cannot publish without complete quote release")
