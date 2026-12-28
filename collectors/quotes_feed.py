@@ -16,6 +16,7 @@ from collections.abc import Mapping
 import logging
 from collections import Counter
 import math
+from numbers import Real
 import json
 import os
 import time
@@ -88,19 +89,85 @@ def index_session_return(closes, sessions):
         return None
 
 
+def etf_daily_row(closes, received_at):
+    """Validate date-labelled bars for the existing US-listed ETF request.
+
+    yfinance daily batches provide exchange-date labels, not trade timestamps.
+    A current-day bar is an evolving aggregate even after the regular close;
+    neither this function nor the return label certifies a final close.
+    """
+    received = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+    if received.utcoffset() is None:
+        raise ValueError("missing ETF receipt timezone")
+    ny = received.astimezone(NY)
+    if not len(closes) or len(closes.index) != len(closes):
+        raise ValueError("missing ETF daily observations")
+    prior = None
+    for stamp in closes.index:
+        if not isinstance(stamp, datetime):
+            raise ValueError("invalid ETF date label")
+        # Daily download strips exchange time zones by default. If one is
+        # retained, accept only a midnight label in the US session calendar.
+        local = stamp if stamp.utcoffset() is None else stamp.astimezone(NY)
+        day = local.date()
+        if (local.hour or local.minute or local.second or local.microsecond
+                or day != stamp.date() or day > ny.date()
+                or (prior is not None and day <= prior)
+                or regular_close(datetime(day.year, day.month, day.day, tzinfo=NY)) is None):
+            raise ValueError("invalid ETF trading date sequence")
+        prior = day
+    raw_last = closes.iloc[-1]
+    if not isinstance(raw_last, Real) or isinstance(raw_last, bool):
+        raise ValueError("invalid ETF numeric type")
+    last = float(raw_last)
+    if not math.isfinite(last) or round(last, 4) <= 0:
+        raise ValueError("invalid ETF price")
+    today = prior == ny.date()
+    if today and ny.hour * 60 + ny.minute < 570:
+        raise ValueError("current ETF daily aggregate before regular open")
+    # Historical gaps/invalid intermediate bars independently suppress a
+    # horizon; no row-count shortcut, even for the five-session horizon.
+    def change(sessions):
+        if len(closes) < sessions + 1:
+            return None
+        values = [closes.iloc[i] for i in range(-sessions-1, 0)]
+        if any(not isinstance(v, Real) or isinstance(v, bool) for v in values):
+            return None
+        return index_session_return(closes, sessions)
+
+    row = {"v": round(last, 4), "received_at": received_at,
+           "source_at": prior.isoformat(), "source_at_kind": "bar_date",
+           "bar_date": prior.isoformat(), "date": prior.isoformat(),
+           "bar_state": "current_day_daily_aggregate" if today else "prior_session_daily_bar",
+           "return_basis": "delayed_current_daily_aggregate_vs_prior_daily_bar" if today else "delayed_prior_session_daily_bars",
+           "chg": change(1)}
+    change5 = change(5)
+    if change5 is not None:
+        row["chg5"] = change5
+    return row
+
+
 def batch_changes(symbols):
-    """1d and 5d % change from daily closes (one batch request)."""
+    """Daily-bar returns in one batch; ETF horizons require exact sessions."""
     out = {}
     try:
         df = yf.download(symbols, period="10d", interval="1d", progress=False,
                          auto_adjust=False, group_by="ticker", threads=True)
     except Exception as e:  # noqa: BLE001
         errors.append(f"yahoo batch: {type(e).__name__}")
-        missing.extend(s for s in symbols if s in ("^DJI", "^RUT"))
+        missing.extend(s for s in symbols if s in ("^DJI", "^RUT") or s in ETFS)
         return out
     for s in symbols:
         try:
             c = df[s]["Close"].dropna()
+            if s in ETFS:
+                row = etf_daily_row(c, utcnow())
+                row.update(src="Yahoo Finance (daily bars, delayed)",
+                           url=f"https://finance.yahoo.com/quote/{s}")
+                if row["chg"] is None or "chg5" not in row:
+                    errors.append("yahoo etf: daily change unavailable for incomplete sessions")
+                out[s] = row
+                continue
             exact_index = s in ("^DJI", "^RUT")
             if len(c) < (1 if exact_index else 2):
                 missing.append(s)
