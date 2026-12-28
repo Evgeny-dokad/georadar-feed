@@ -23,6 +23,9 @@ CURL = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{CIK}.json"
 SURL = f"https://data.sec.gov/submissions/CIK{CIK}.json"
 HURL = FOLDER + ACC + "-index-headers.html"
 HEADER_FIXTURE = b"<html><pre>synthetic header fixture; adapter result is independently mocked</pre></html>"
+# Exact synthetic SGML and normalized output from the existing terminal
+# normalizeSecHeader (PR282); not an SEC source specimen or contact.
+CURRENT_REPORT_FIXTURES = json.loads(r'''{"headers":[{"url":"https://www.sec.gov/Archives/edgar/data/123456/000099999926000003/0000999999-26-000003-index-headers.html","requested_url":"https://www.sec.gov/Archives/edgar/data/123456/000099999926000003/0000999999-26-000003-index-headers.html","retrieved_at":"2026-12-28T19:00:00.000Z","header_text":"<SEC-DOCUMENT>0000999999-26-000003-index.html : 20261112\n<SEC-HEADER>0000999999-26-000003.hdr.sgml : 20261112\nACCESSION NUMBER: 0000999999-26-000003\nCONFORMED SUBMISSION TYPE: 8-K\nCONFORMED PERIOD OF REPORT: 20261110\nFILED AS OF DATE: 20261112\n<ACCEPTANCE-DATETIME>20261112123000\nFILER:\n CENTRAL INDEX KEY: 0000123456\n</SEC-HEADER>\n"},{"url":"https://www.sec.gov/Archives/edgar/data/123456/000099999926000004/0000999999-26-000004-index-headers.html","requested_url":"https://www.sec.gov/Archives/edgar/data/123456/000099999926000004/0000999999-26-000004-index-headers.html","retrieved_at":"2026-12-28T19:00:00.000Z","header_text":"<SEC-DOCUMENT>0000999999-26-000004-index.html : 20261201\n<SEC-HEADER>0000999999-26-000004.hdr.sgml : 20261201\nACCESSION NUMBER: 0000999999-26-000004\nCONFORMED SUBMISSION TYPE: 8-K/A\nCONFORMED PERIOD OF REPORT: 20261110\nFILED AS OF DATE: 20261201\n<ACCEPTANCE-DATETIME>20261201123000\nFILER:\n CENTRAL INDEX KEY: 0000123456\n</SEC-HEADER>\n"}],"rows":[{"cik":"0000123456","accession":"0000999999-26-000003","form":"8-K","observed":"2026-11-10","published":"2026-11-12","url":"https://www.sec.gov/Archives/edgar/data/123456/000099999926000003/0000999999-26-000003-index-headers.html","sec_meta":{"role":"filer","report_period":"2026-11-10","filing_date":"2026-11-12","acceptance_local":"2026-11-12T12:30:00","acceptance_timezone":null,"actual_publication_timestamp":null,"publication_basis":"public-archive-filing-date","retrieved_at":"2026-12-28T19:00:00.000Z","amendment":false,"amends_accession":null,"financial_value":null,"transaction_inference":null,"holdings_inference":null}},{"cik":"0000123456","accession":"0000999999-26-000004","form":"8-K/A","observed":"2026-11-10","published":"2026-12-01","url":"https://www.sec.gov/Archives/edgar/data/123456/000099999926000004/0000999999-26-000004-index-headers.html","sec_meta":{"role":"filer","report_period":"2026-11-10","filing_date":"2026-12-01","acceptance_local":"2026-12-01T12:30:00","acceptance_timezone":null,"actual_publication_timestamp":null,"publication_basis":"public-archive-filing-date","retrieved_at":"2026-12-28T19:00:00.000Z","amendment":true,"amends_accession":null,"financial_value":null,"transaction_inference":null,"holdings_inference":null}}]}''')
 
 class Response(io.BytesIO):
     def __init__(self, raw, url, mime, *, status=200, length=None, extra=()):
@@ -229,6 +232,60 @@ class AuthorizedTransport(unittest.TestCase):
         self.opener.open.side_effect=[Response(COVER.replace(b"0000123456",b"0000123457"),FOLDER+"primary_doc.xml","application/xml"),Response(TABLE,FOLDER+"infotable.xml","text/xml")]
         with self.assertRaises(ValueError):
             self.client.preview_13f(**params)
+
+    def test_8k_header_one_request_exact_receipt_filing_only(self):
+        for spec,row in zip(CURRENT_REPORT_FIXTURES["headers"],CURRENT_REPORT_FIXTURES["rows"]):
+            with self.subTest(form=row["form"]):
+                raw=spec["header_text"].encode("utf-8")
+                self.opener.reset_mock()
+                self.opener.open.side_effect=[Response(raw,spec["url"],"text/html",length=len(raw))]
+                r=self.client.fetch_8k_header(cik=row["cik"],accession=row["accession"],form=row["form"])
+                self.assertEqual(r.header_adapter_input(),spec)
+                self.assertEqual(r.metadata()["sha256"],hashlib.sha256(raw).hexdigest())
+                self.assertEqual(r.metadata()["size"],len(raw))
+                p=self.client.preview_8k_header(cik=row["cik"],accession=row["accession"],form=row["form"],
+                    header_receipt=r,normalized_header=row)
+                self.assertEqual(self.opener.open.call_count,1)
+                self.assertEqual(self.opener.open.call_args.args[0].full_url,spec["url"])
+                self.assertEqual(self.opener.open.call_args.args[0].get_method(),"GET")
+                self.assertEqual(p,{
+                    "schema":"georadar.sec.8k.filing-header.v1","transport_preview":True,
+                    "accession":row["accession"],"form":row["form"],"filer_cik":row["cik"],
+                    "report_period":row["observed"],"filing_date":row["published"],
+                    "actual_publication_timestamp":None,"amendment":row["form"].endswith("/A"),"amends_accession":None,
+                    "coverage_complete":False,"transport_receipts":[r.metadata()]})
+                self.assertNotIn("header_text",p)
+                self.assertNotIn("MOCK-ONLY",str(p))
+
+    def test_8k_header_invalid_selector_never_contacts(self):
+        for bad in [{"form":"10-K"},{"form":"4"},{"form":"13F-HR"},{"accession":"../x"},{"cik":"0"},{"cik":"http://evil.invalid"}]:
+            params=dict(cik=CIK,accession=ACC,form="8-K")
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                self.client.fetch_8k_header(**{**params,**bad})
+        with self.assertRaises(ValueError):
+            self.client.fetch_ownership_header(cik=CIK,accession=ACC,form="8-K")
+        self.opener.open.assert_not_called()
+
+    def test_8k_header_mismatched_receipt_or_normalized_row_no_fetch(self):
+        spec,row=CURRENT_REPORT_FIXTURES["headers"][0],CURRENT_REPORT_FIXTURES["rows"][0]
+        self.opener.open.side_effect=[Response(spec["header_text"].encode("utf-8"),spec["url"],"text/html")]
+        r=self.client.fetch_8k_header(cik=row["cik"],accession=row["accession"],form=row["form"])
+        params=dict(cik=row["cik"],accession=row["accession"],form=row["form"],header_receipt=r,normalized_header=row)
+        cases=[
+            {"header_receipt":dataclasses.replace(r)},
+            {"form":"8-K/A"},{"accession":"0000999999-26-000004"},
+            {"normalized_header":{**row,"cik":"0000123457"}},
+            {"normalized_header":{**row,"url":row["url"]+"?other=1"}},
+            {"normalized_header":{**row,"sec_meta":{**row["sec_meta"],"role":"issuer"}}},
+            {"normalized_header":{**row,"sec_meta":{**row["sec_meta"],"retrieved_at":"2026-12-28T19:00:01.000Z"}}},
+            {"normalized_header":{**row,"observed":"2026-11-09"}},
+            {"normalized_header":{**row,"published":"2026-11-13"}},
+        ]
+        self.opener.reset_mock()
+        for bad in cases:
+            with self.subTest(bad=bad),self.assertRaises(ValueError):
+                self.client.preview_8k_header(**{**params,**bad})
+        self.opener.open.assert_not_called()
 
     def test_bad_receipt_or_header_and_xml_path_fail_before_fetch(self):
         r,row=self._header()

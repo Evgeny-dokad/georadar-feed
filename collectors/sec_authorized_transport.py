@@ -26,6 +26,7 @@ BODY_DEADLINE = 45
 _LOCK = threading.Lock()
 _LAST_START = None
 _OWNERSHIP_FORMS = {"4", "4/A", "13F-HR", "13F-HR/A"}
+_CURRENT_REPORT_FORMS = {"8-K", "8-K/A"}
 _XML_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,199}\.xml", re.I)
 _TYPES = {
     "json": {"application/json"},
@@ -251,6 +252,27 @@ class SecClient:
         if (ncik, nacc, nform, nf) != (cik, accession, form, folder):
             _fail("header-selector-mismatch")
         return folder
+
+    def fetch_8k_header(self, *, cik, accession, form):
+        """Exact public current-report index-header only; not the report body."""
+        cik = _select(cik, accession, form, _CURRENT_REPORT_FORMS)
+        return self._fetch(_folder(cik, accession) + accession + "-index-headers.html", "header")
+
+    def preview_8k_header(self, *, cik, accession, form, header_receipt, normalized_header):
+        """Same receipt + existing SEC SGML parser output; no additional fetch.
+
+        This validates the filing-header identity and dates, not the 8-K
+        document content, materiality, price impact or source authentication.
+        """
+        self._ownership_header(cik=cik, accession=accession, form=form, receipt=header_receipt,
+            normalized=normalized_header, allowed=_CURRENT_REPORT_FORMS, role="filer")
+        meta = normalized_header["sec_meta"]
+        return {"schema": "georadar.sec.8k.filing-header.v1", "transport_preview": True,
+                "accession": normalized_header["accession"], "form": normalized_header["form"],
+                "filer_cik": facts.norm_cik(normalized_header["cik"]),
+                "report_period": meta["report_period"], "filing_date": meta["filing_date"],
+                "actual_publication_timestamp": None, "amendment": meta["amendment"], "amends_accession": None,
+                "coverage_complete": False, "transport_receipts": [header_receipt.metadata()]}
 
     def preview_form4(self, *, cik, accession, form, header_receipt, normalized_header, xml_filename):
         name = _filename(xml_filename)
