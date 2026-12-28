@@ -25,6 +25,17 @@ source = SCREENER_SOURCE
 EXCHANGES = {"N": "nyse", "A": "amex", "P": "arca", "Z": "bats", "V": "iex"}
 SYMBOL = re.compile(r"^[A-Z][A-Z0-9]{0,15}(?:[./-][A-Z0-9]{1,5})?$")
 coverage = {}
+# Exact rows returned by this scan only; not inferred from the source label.
+_row_origins = {}
+
+
+def is_directory_row(row):
+    """True only for an exact admitted directory fallback row in the last scan."""
+    if not isinstance(row, (list, tuple)) or len(row) != 9 or not ticker(row[0]):
+        return False
+    if row[8] not in ("nasdaq", *EXCHANGES.values()) or row[1] is not None:
+        return False
+    return _row_origins.get(row[0]) == ("directory", tuple(row))
 
 
 def count(stats, key, field, n=1):
@@ -158,6 +169,7 @@ def scan():
     source = SCREENER_SOURCE
     notes.clear()
     coverage.clear()
+    _row_origins.clear()
     coverage.update({"market_denominator": None, "complete_market_verified": False,
                      "sources": {}, "duplicate_rows": 0, "conflicting_tickers": 0})
     rows, blocked = {}, set()
@@ -189,6 +201,7 @@ def scan():
     def finish():
         counts = {}
         for row, origin in rows.values():
+            _row_origins[row[0]] = (origin, tuple(row))
             count(counts, origin + ":" + row[8], "unique_admitted")
         coverage["unique_admitted_by_source_exchange"] = counts
         coverage["unique_admitted"] = len(rows)

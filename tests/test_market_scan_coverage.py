@@ -140,6 +140,23 @@ class MarketScanCoverageTest(unittest.TestCase):
         self.assertFalse(m.coverage["complete_market_verified"])
         self.assertEqual(m.coverage["unique_admitted"], 3001)
 
+    def test_directory_origin_is_exact_and_resets_per_scan(self):
+        with patch.object(m, "fetch", side_effect=[[{"symbol": "PRIMARY"}], [screen("NY")], [screen("AM")]]), \
+             patch.object(m, "symdir", return_value=[listed("FALL")]):
+            rows = m.scan()
+        by_symbol = {row[0]: row for row in rows}
+        self.assertFalse(m.is_directory_row(by_symbol["PRIMARY"]))
+        self.assertTrue(m.is_directory_row(by_symbol["FALL"]))
+        self.assertFalse(m.is_directory_row(listed("FALL", "amex")))
+        self.assertFalse(m.is_directory_row(listed("UNKNOWN")))
+        changed = by_symbol["FALL"][:]
+        changed[5] = 99
+        self.assertFalse(m.is_directory_row(changed))
+        with patch.object(m, "fetch", side_effect=[[screen("N")], [screen("NY")], [screen("AM")]]), \
+             patch.object(m, "symdir", return_value=[]):
+            m.scan()
+        self.assertFalse(m.is_directory_row(by_symbol["FALL"]))
+
 
 if __name__ == "__main__":
     unittest.main()

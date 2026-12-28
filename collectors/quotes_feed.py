@@ -351,7 +351,7 @@ def main():
     scan = market_scan.scan()
     scan_received_at = utcnow()
     errors.extend(market_scan.notes)
-    listed_only = {r[0] for r in scan if r[1] is None and market_scan.source.startswith("Nasdaq Trader")}
+    listed_only = {r[0] for r in scan if market_scan.is_directory_row(r)}
     ts = NOW.isoformat().replace("+00:00", "Z")
     hist = load_hist()
     quotes = {}
@@ -364,6 +364,9 @@ def main():
         time.sleep(20)
         yq.update(yahoo_batch(retry, chunk=50))
     for sym, price, chg_pct, chg, vol, mcap, sector, industry, exch in scan:
+        # Also reject an unsolicited Yahoo row for a noneligible primary candidate.
+        if price is None and sym not in listed_only:
+            continue
         y = yq.get(sym)
         if y:
             try:
