@@ -22,10 +22,12 @@ if __package__:
     from . import publish_diagnostics as diagnostic
     from .market_calendar import NY, regular_close, session as market_session
     from .fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
+    from .observed_scan import validate_pair as validate_scan_pair, status_present as validate_scan_status, finalize as finalize_scan, bind as bind_scan
 else:
     import publish_diagnostics as diagnostic
     from market_calendar import NY, regular_close, session as market_session
     from fx_contract import validate_fx_release, validate_fx_pair, validate_status_fx
+    from observed_scan import validate_pair as validate_scan_pair, status_present as validate_scan_status, finalize as finalize_scan, bind as bind_scan
 
 FILES = {"latest.json", "status.json", "market_hist.json", "map.json"}
 # Internal publisher-owned metadata, NOT accepted from caller, NOT exported
@@ -64,8 +66,19 @@ def timestamp(s):
 def read(path):
     if path.is_symlink() or not path.is_file():
         raise Rejected("invalid feed file")
+    duplicates = False
+    def pairs(items):
+        nonlocal duplicates
+        out = {}
+        for key, val in items:
+            if key in out:
+                duplicates = True
+            out[key] = val
+        return out
     with path.open(encoding="utf-8") as f:
-        obj = json.load(f, parse_constant=lambda _: (_ for _ in ()).throw(Rejected("nonfinite JSON")))
+        obj = json.load(f, object_pairs_hook=pairs, parse_constant=lambda _: (_ for _ in ()).throw(Rejected("nonfinite JSON")))
+    if duplicates and isinstance(obj, dict) and ("scan_digest" in obj or "observed_scan" in obj or isinstance(obj.get("release"), dict) and "scan_digest" in obj["release"]):
+        raise Rejected("ambiguous scan JSON")
     if not isinstance(obj, dict):
         raise Rejected("feed must be an object")
     return obj
@@ -305,6 +318,12 @@ def quarantine_payload(new, stat, old, archive):
         out["status"] = "degraded"
     status.update(status=out["status"], n_quotes=out["n_quotes"], errors=out.get("errors", []),
                   diagnostics=out["diagnostics"], quarantine_digest=obj["digest"])
+    try:
+        if validate_scan_pair(new, stat):
+            bind_scan(out, status, finalize_scan(new["observed_scan"], out))
+            validate_scan_pair(out, status)
+    except (TypeError, ValueError, KeyError, OverflowError) as e:
+        raise Rejected("scan release/status mismatch") from e
     validate_quotes(out)
     return out, status, obj
 
@@ -329,6 +348,10 @@ def validate_status(v):
         validate_status_fx(v)
     except ValueError as e:
         raise Rejected("invalid optional FX status digest") from e
+    try:
+        validate_scan_status(v)
+    except ValueError as e:
+        raise Rejected("invalid optional scan status digest") from e
 
 
 def history_dates(obj):
@@ -388,6 +411,10 @@ def choose_update(old_dir, inputs, derived_dir=None):
             validate_fx_pair(latest, stat)
         except (TypeError, ValueError, OverflowError) as e:
             raise Rejected("FX release/status mismatch") from e
+        try:
+            validate_scan_pair(latest, stat)
+        except (TypeError, ValueError, KeyError, OverflowError) as e:
+            raise Rejected("scan release/status mismatch") from e
         previous = old.get("latest.json")
         if previous is not None:
             old_at, new_at = timestamp(previous.get("generated_at")), timestamp(latest["generated_at"])
@@ -418,6 +445,10 @@ def choose_update(old_dir, inputs, derived_dir=None):
             validate_fx_pair(existing, stat)
         except (TypeError, ValueError, OverflowError) as e:
             raise Rejected("FX release/status mismatch") from e
+        try:
+            validate_scan_pair(existing, stat)
+        except (TypeError, ValueError, KeyError, OverflowError) as e:
+            raise Rejected("scan release/status mismatch") from e
     if history is not None:
         if latest is None:
             raise Rejected("history cannot publish without complete quote release")

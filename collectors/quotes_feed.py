@@ -28,6 +28,7 @@ import market_scan
 from market_calendar import NY, session as market_session, regular_close
 from publish_feed import history_dates
 from fx_contract import boi_record, fx_digest, check_boi
+from observed_scan import packet as scan_packet, bind as bind_scan
 
 INDICES = {
     "Nasdaq": "^IXIC", "S&P 500": "^GSPC",
@@ -343,7 +344,7 @@ def load_hist():
     return None  # Do not replace a previously published history after unavailable input.
 
 
-def main():
+def main(observed_scan_proof=False):
     t0 = time.time()
     os.makedirs("feed", exist_ok=True)
     sess, ny = session_ny()
@@ -480,6 +481,10 @@ def main():
         # and exact matching successful status. Failed status authenticates no FX.
         feed["release"]["fx_digest"] = fx_digest(fx)
         status["fx_digest"] = feed["release"]["fx_digest"]
+        if observed_scan_proof is True:
+            if market_scan.coverage.get("unique_admitted") != len(scan):
+                raise ValueError("scan coverage disagrees with admitted rows")
+            bind_scan(feed, status, scan_packet(feed, market_scan.coverage, expected))
     with open("feed/status.json", "w", encoding="utf-8") as f:
         json.dump(status, f, ensure_ascii=False, separators=(",", ":"))
     if not ok:
