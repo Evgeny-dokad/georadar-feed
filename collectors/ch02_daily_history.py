@@ -10,7 +10,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from collections.abc import Mapping
 
 if __package__:
-    from .market_calendar import NY, CALENDAR, regular_close
+    from .market_calendar import NY, regular_close
 else:
     from market_calendar import NY, CALENDAR, regular_close
 

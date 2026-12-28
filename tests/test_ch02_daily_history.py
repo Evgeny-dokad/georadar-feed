@@ -1,9 +1,9 @@
 """Offline CH-02 contract checks; no network or production writes."""
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from types import SimpleNamespace
 
-import pandas as pd
 from collectors import ch02_daily_history as c
 
 NOW = datetime(2026, 12, 28, 19, 0, tzinfo=timezone.utc)
@@ -12,12 +12,22 @@ TODAY = date(2026, 12, 28)
 META = dict(symbol="KO", currency="USD", exchangeTimezoneName="America/New_York",
             instrumentType="EQUITY", exchangeName="NYQ", fullExchangeName="NYSE")
 
+class Frame:
+    """Minimal provider protocol; CI has no pandas install step."""
+    def __init__(self, rows, columns=None):
+        self.rows = rows
+        self.columns = set(rows[0][1]) if columns is None else set(columns)
+    def __len__(self): return len(self.rows)
+    def iterrows(self): return iter(self.rows)
+
+def stamp(day):
+    return datetime.fromisoformat(day).replace(tzinfo=ZoneInfo("America/New_York"))
+
 def frame():
-    dates = pd.DatetimeIndex(["2026-12-21", "2026-12-22", "2026-12-23",
-                              "2026-12-24", "2026-12-28"], tz="America/New_York")
-    return pd.DataFrame({"Open":[10]*5,"High":[12]*5,"Low":[9]*5,"Close":[11]*5,
-                         "Volume":[100]*5,"Stock Splits":[0]*5,
-                         "Adj Close":[1]*5}, index=dates)
+    return Frame([(stamp(day), {"Open":10,"High":12,"Low":9,"Close":11,
+                                "Volume":100,"Stock Splits":0,"Adj Close":1})
+                  for day in ["2026-12-21","2026-12-22","2026-12-23",
+                              "2026-12-24","2026-12-28"]])
 
 class TestCH02(unittest.TestCase):
     def build(self, f=None, m=None, **kwargs):
@@ -37,7 +47,7 @@ class TestCH02(unittest.TestCase):
         self.assertEqual(d["updated_at"],NOW.isoformat())
 
     def test_unsorted_rows_sorted(self):
-        self.assertEqual(self.build(frame().iloc[::-1])["rows"],self.build()["rows"])
+        self.assertEqual(self.build(Frame(frame().rows[::-1]))["rows"],self.build()["rows"])
 
     def test_symbol_and_listing(self):
         for delta in ({"symbol":"OTHER"},{"currency":"ILS"},{"exchangeName":"NMS"},
@@ -49,27 +59,27 @@ class TestCH02(unittest.TestCase):
 
     def test_missing_and_duplicate(self):
         f=frame()
-        for broken in (f.drop(f.index[1]),pd.concat([f.iloc[:3],f.iloc[1:2],f.iloc[3:]]),
-                       f.drop(columns="Stock Splits"),f.iloc[:-1]):
+        for broken in (Frame(f.rows[:1]+f.rows[2:]),Frame(f.rows[:3]+f.rows[1:2]+f.rows[3:]),
+                       Frame(f.rows,f.columns-{"Stock Splits"}),Frame(f.rows[:-1])):
             with self.assertRaises(ValueError): self.build(broken)
 
     def test_closed_or_future_session(self):
         for day in ("2026-12-25","2026-12-27","2026-12-29"):
-            f=frame(); f.index=f.index[:-1].append(pd.DatetimeIndex([day],tz="America/New_York"))
+            f=frame(); f.rows[-1]=(stamp(day),f.rows[-1][1])
             with self.assertRaises(ValueError): self.build(f)
 
     def test_split_and_invalid_numeric(self):
         for col,val in (("Stock Splits",2),("Volume",-1),("High",1),("Close",float("nan"))):
-            f=frame(); f.loc[f.index[0],col]=val
+            f=frame(); f.rows[0][1][col]=val
             with self.assertRaises(ValueError): self.build(f)
-        f=frame(); f.loc[f.index[-1],"Stock Splits"]=2
+        f=frame(); f.rows[-1][1]["Stock Splits"]=2
         with self.assertRaises(ValueError): self.build(f)
 
     def test_clock_timezone_and_calendar(self):
         with self.assertRaises(ValueError): self.build(receipt=NOW.replace(tzinfo=None))
-        with self.assertRaises(ValueError): self.build(receipt=datetime(2026,12,29,tzinfo=timezone.utc)+pd.Timedelta(hours=8))
+        with self.assertRaises(ValueError): self.build(receipt=datetime(2026,12,29,tzinfo=timezone.utc)+timedelta(hours=8))
         with self.assertRaises(ValueError): self.build(start=date(2025,12,31))
-        f=frame();f.index=f.index.tz_localize(None)
+        f=frame();f.rows=[(d.replace(tzinfo=None),r) for d,r in f.rows]
         with self.assertRaises(ValueError): self.build(f)
 
     def test_collect_same_request_and_params(self):
