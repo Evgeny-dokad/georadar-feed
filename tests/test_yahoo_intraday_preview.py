@@ -1,10 +1,11 @@
 """DATA-01 synthetic minute preview tests; no provider calls or files."""
-import contextlib, io, json, unittest
+import contextlib, io, json, unittest, sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 from test_quote_producer import q
-import yahoo_intraday_preview as p
+with patch.dict(sys.modules, {"quotes_feed": q}):
+    import yahoo_intraday_preview as p
 
 UTC=timezone.utc
 REG=datetime(2026,12,22,15,3,tzinfo=UTC)
