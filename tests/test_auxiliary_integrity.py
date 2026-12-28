@@ -3,6 +3,13 @@ import hashlib
 import io
 import json
 import unittest
+import contextlib
+import importlib
+import sys
+import types
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
 
 from collectors import publish_feed as pub
 from collectors.auxiliary_integrity import auxiliary_digest, auxiliary_material, validate_aux_pair
@@ -151,3 +158,60 @@ class AuxiliaryIntegrityTest(unittest.TestCase):
         proof(l, s)
         self.assertTrue(validate_aux_pair(l, s))
         self.assertEqual(set(choose(l, s)), {"latest.json", "status.json"})
+
+    def test_explicit_producer_to_publisher_gate(self):
+        # Same collector code as CLI; fake source results and capture files in RAM.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "collectors"))
+        try:
+            with patch.dict(sys.modules, {"yfinance": types.ModuleType("yfinance"),
+                                          "requests": types.ModuleType("requests")}):
+                q = importlib.import_module("quotes_feed")
+        finally:
+            sys.path.pop(0)
+        class Capture(io.StringIO):
+            def __exit__(self, *args):
+                outputs[self.name] = json.loads(self.getvalue())
+                self.close()
+        def capture(name, *args, **kwargs):
+            out = Capture()
+            out.name = name.split("/")[-1]
+            return out
+        start = datetime(2026, 12, 22, 15, 0, tzinfo=timezone.utc)
+        finish = "2026-12-22T15:05:00Z"
+        rows = [[f"X{i}", 10, 1, 1, 100, None, "", "", "TEST"] for i in range(3002)]
+        yq = {f"X{i}": {"price":10,"chg":1,"chg_pct":10,"volume":100,"prev_close":9,
+                        "date":"2026-12-22","received_at":"2026-12-22T15:03:00Z"}
+              for i in range(3002)}
+        legacy_digests = None
+        for opt_in, enough in ((False, True), (True, True), (True, False)):
+            with self.subTest(opt_in=opt_in, enough=enough):
+                outputs = {}
+                with patch.object(q,"NOW",start), patch.object(q,"utcnow",return_value=finish), \
+                        patch.object(q,"errors",[]), patch.object(q,"missing",[]), \
+                        patch.object(q.market_scan,"scan",return_value=rows if enough else []), \
+                        patch.object(q.market_scan,"notes",[]), patch.object(q.market_scan,"source","Nasdaq"), \
+                        patch.object(q,"yahoo_batch",return_value=yq if enough else {}), \
+                        patch.object(q,"index_changes",return_value={"Nasdaq":{"v":1.0}}), \
+                        patch.object(q,"batch_changes",return_value={"XLK":{"v":2.0}}), \
+                        patch.object(q,"usdils",return_value={}), patch.object(q,"load_hist",return_value=None), \
+                        patch.object(q.os,"makedirs"), patch.object(q,"open",capture,create=True), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    if enough:
+                        if opt_in: q.main(auxiliary_proof=True)
+                        else: q.main()
+                    else:
+                        with self.assertRaises(SystemExit): q.main(auxiliary_proof=True)
+                if enough:
+                    l, s = outputs["latest.json"], outputs["status.json"]
+                    self.assertEqual(validate_aux_pair(l,s), opt_in)
+                    self.assertEqual(set(choose(l,s)), {"latest.json","status.json"})
+                    digests = (l["release"]["digest"], l["release"]["fx_digest"], s["fx_digest"])
+                    if not opt_in:
+                        legacy_digests = digests
+                    if opt_in:
+                        self.assertEqual(digests, legacy_digests)
+                        l["etfs"]["XLK"]["v"] = 3.0
+                        with self.assertRaises(pub.Rejected): choose(l,s)
+                else:
+                    self.assertNotIn("latest.json",outputs)
+                    self.assertNotIn("aux_digest",outputs["status.json"])

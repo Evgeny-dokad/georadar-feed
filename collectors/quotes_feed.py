@@ -343,7 +343,7 @@ def load_hist():
     return None  # Do not replace a previously published history after unavailable input.
 
 
-def main():
+def main(*, auxiliary_proof=False):
     t0 = time.time()
     os.makedirs("feed", exist_ok=True)
     sess, ny = session_ny()
@@ -477,6 +477,11 @@ def main():
         # and exact matching successful status. Failed status authenticates no FX.
         feed["release"]["fx_digest"] = fx_digest(fx)
         status["fx_digest"] = feed["release"]["fx_digest"]
+        if auxiliary_proof is True:
+            # Explicit local/test opt-in only; CLI/workflow remains legacy.
+            from auxiliary_integrity import auxiliary_digest
+            feed["release"]["aux_digest"] = auxiliary_digest(feed)
+            status["aux_digest"] = feed["release"]["aux_digest"]
     with open("feed/status.json", "w", encoding="utf-8") as f:
         json.dump(status, f, ensure_ascii=False, separators=(",", ":"))
     if not ok:

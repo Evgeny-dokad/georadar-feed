@@ -2,7 +2,7 @@
 
 At main 710f515, `release.digest` covers only quotes. The same valid quotes checksum survives changes to indices/etfs. The existing FX and quarantine checks are separate and must remain unchanged. A checksum is not a source signature and does not prove freshness, identity, calendar or completeness of observations.
 
-This draft adds an optional pure checksum helper and publisher admission gate; the collector does NOT emit proof, no workflow, environment, network, terminal consumer or source is changed. Existing release/status pairs without either auxiliary digest continue down the original quotes-only route. They provide no auxiliary proof.
+This draft adds an optional pure checksum helper and publisher admission gate; the collector emits only when its Python entry point is explicitly called as main(auxiliary_proof=True). The CLI/workflow calls main() and remains legacy. No workflow, environment, network, terminal consumer or source is changed. Existing release/status pairs without either auxiliary digest continue down the original quotes-only route. They provide no auxiliary proof.
 
 ## Optional wire contract
 
@@ -13,4 +13,4 @@ This draft adds an optional pure checksum helper and publisher admission gate; t
 
 Exact cross-language fixture using the current terminal parser from main 570a3fd: `S&P 500: {v:1.0,chg:-0.0,tiny:1e-07}`, `XLK:{v:123.5,label:"день"}`, generated_at=2026-12-22T14:00:00Z, release_id=2026-12-22T14:00:00Z-fixture. SHA-256 d8cc5b94f973b4dcb6dc60c69aaac0d909d5415dc1627c7ba908d02aff3f3a32. Changing 1.0 to 1 yields different proof; duplicate key is rejected by terminal parser. No actual market observation in fixture.
 
-Future activation is a separate decision: add an explicit producer emission after status construction and a terminal supplemental consumer using verified raw texts, repeat combined regression with CC05/SCR16 and verify same-release delivery. Do not activate this helper in production or silently downgrade a proof-present producer without owner-approved integration.
+Future activation is a separate decision: enable the explicit producer option only after a terminal supplemental consumer using verified raw texts is implemented, repeat combined regression with CC05/SCR16 and verify same-release delivery. Do not activate this helper in production or silently downgrade a proof-present producer without owner-approved integration.
