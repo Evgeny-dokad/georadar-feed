@@ -24,6 +24,7 @@ MIN_QUOTES = 3000
 MAX_BYTES = 64 * 1024 * 1024
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{10,200}$")
 FILES = ("latest.json", "status.json")
+DIGEST_PATTERN = re.compile(r"^[a-f0-9]{64}$")
 
 
 class DeliveryError(Exception):
@@ -77,6 +78,9 @@ def validate_document(name, raw, *, min_quotes=MIN_QUOTES):
                 not isinstance(release, dict) or not isinstance(release.get("id"), str) or
                 release.get("digest") != quote_digest(quotes)):
             raise DeliveryError("latest.json schema, coverage or digest invalid")
+        if "quarantine_digest" in release and (not isinstance(release["quarantine_digest"], str) or
+                not DIGEST_PATTERN.fullmatch(release["quarantine_digest"])):
+            raise DeliveryError("invalid quarantine release digest")
         try:
             validate_fx_release(obj)
         except (TypeError, ValueError, OverflowError) as e:
@@ -88,6 +92,10 @@ def validate_document(name, raw, *, min_quotes=MIN_QUOTES):
                 (obj["collect_ok"] and obj.get("publish_ok") is not False and obj["n_quotes"] < min_quotes) or
                 (not obj["collect_ok"] and obj["status"] == "ok")):
             raise DeliveryError("status.json schema invalid")
+        if "quarantine_digest" in obj and (not obj["collect_ok"] or obj.get("publish_ok") is False or
+                not isinstance(obj["quarantine_digest"], str) or
+                not DIGEST_PATTERN.fullmatch(obj["quarantine_digest"])):
+            raise DeliveryError("invalid quarantine status digest")
         try:
             validate_status_fx(obj)
         except ValueError as e:
@@ -102,10 +110,12 @@ def load_release(path, *, min_quotes=MIN_QUOTES):
                                     min_quotes=min_quotes) for name in FILES}
     latest, status = (docs[n] for n in FILES)
     if status.obj["collect_ok"] and status.obj.get("publish_ok") is not False:
-        if (status.stamp != latest.stamp or
+        if (status.obj["generated_at"] != latest.obj["generated_at"] or
                 status.obj["n_quotes"] != latest.obj["n_quotes"] or
                 status.obj["status"] != latest.obj.get("status")):
             raise DeliveryError("published release mismatch")
+        if latest.obj["release"].get("quarantine_digest") != status.obj.get("quarantine_digest"):
+            raise DeliveryError("quarantine release/status mismatch")
         try:
             validate_fx_pair(latest.obj, status.obj)
         except (TypeError, ValueError, OverflowError) as e:
@@ -195,6 +205,8 @@ def deliver(client, directory, file_ids, *, min_quotes=MIN_QUOTES):
             continue
         if metadata(client, n, ids[n]) != remote[n][1]:
             raise DeliveryError("Drive target changed before write")
+        if n == "status.json" and snapshot(client, "latest.json", ids["latest.json"])[0] != docs["latest.json"].data:
+            raise DeliveryError("Drive latest changed before status write")
         try:
             client.overwrite(ids[n], proposed.data, remote[n][1]["mimeType"])
         except Exception:

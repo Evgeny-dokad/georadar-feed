@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from collectors.drive_delivery import DeliveryError, deliver, quote_digest, _md5
+from collectors import publish_feed
 
 
 IDS = {"latest.json": "synthetic_quote_id", "status.json": "synthetic_status_id"}
@@ -133,6 +134,96 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaises(DeliveryError):
             self.run_delivery(self.old)
         self.assertFalse(self.client.calls)
+
+
+    def test_quarantine_pair_matched_and_unmatched(self):
+        latest, status = [json.loads(self.new[name]) for name in IDS]
+        latest["release"]["quarantine_digest"] = "a" * 64
+        status["quarantine_digest"] = "a" * 64
+        for left, right in [("a"*64, "b"*64), ("a"*64, None), (None, "a"*64), ("bad", "bad")]:
+            for obj, key, value in ((latest["release"], "quarantine_digest", left),
+                                    (status, "quarantine_digest", right)):
+                if value is None:
+                    obj.pop(key, None)
+                else:
+                    obj[key] = value
+            with self.subTest(left=left, right=right), self.assertRaises(DeliveryError):
+                self.run_delivery(dict(zip(IDS, [json.dumps(latest).encode(), json.dumps(status).encode()])))
+            self.assertFalse(self.client.calls)
+        latest["release"]["quarantine_digest"] = "a"*64
+        status["quarantine_digest"] = "a"*64
+        self.assertEqual(set(self.run_delivery(dict(zip(IDS, [json.dumps(latest).encode(), json.dumps(status).encode()]))).values()), {"updated"})
+
+    def test_same_instant_different_marker_spelling_rejected(self):
+        status = json.loads(self.new["status.json"])
+        status["generated_at"] = "2026-12-22T12:15:00-05:00"
+        self.new["status.json"] = json.dumps(status).encode()
+        with self.assertRaises(DeliveryError):
+            self.run_delivery()
+        self.assertFalse(self.client.calls)
+
+    def test_failed_status_cannot_authenticate_quarantine(self):
+        docs = documents("2026-12-22T17:15:00Z", failed=True)
+        docs["latest.json"] = self.old["latest.json"]
+        status = json.loads(docs["status.json"])
+        status["quarantine_digest"] = "a"*64
+        docs["status.json"] = json.dumps(status).encode()
+        with self.assertRaises(DeliveryError):
+            self.run_delivery(docs)
+        self.assertFalse(self.client.calls)
+
+    def test_latest_changed_before_status_marker_stops(self):
+        original = self.client.metadata
+        latest_id, status_id = list(IDS.values())
+        def change(file_id):
+            if file_id == status_id and self.client.calls == [latest_id]:
+                self.client.docs[latest_id] = self.old["latest.json"]
+                self.client.versions[latest_id] += 1
+            return original(file_id)
+        self.client.metadata = change
+        with self.assertRaises(DeliveryError):
+            self.run_delivery()
+        self.assertEqual(self.client.calls, [latest_id])
+        self.assertEqual(self.client.docs[status_id], self.old["status.json"])
+
+    def test_actual_publisher_selected_pair_roundtrip(self):
+        # Explicit synthetic whole-market-sized snapshot, not a provider release.
+        from collectors.fx_contract import fx_digest
+        stamp = "2026-12-28T15:05:00.987654Z"
+        quotes = {f"FIX{i:04d}": {"price": 10.0, "source_at": "2026-12-28",
+                                   "source_at_kind": "bar_date"} for i in range(3002)}
+        latest = dict(v=2, generated_at=stamp, status="degraded", n_quotes=len(quotes),
+                      quotes=quotes, usdils={}, release={"id": stamp+"-local",
+                          "digest": quote_digest(quotes), "fx_digest": fx_digest({})})
+        status = dict(v=1, generated_at=stamp, status="degraded", collect_ok=True, publish_ok=True,
+                      n_quotes=len(quotes), fx_digest=fx_digest({}))
+        pair = dict(zip(IDS, [json.dumps(latest, separators=(",", ":")).encode(),
+                             json.dumps(status, separators=(",", ":")).encode()]))
+        self.put(pair)
+        paths = {name: Path(self.tmp.name, name) for name in IDS}
+        old_dir = Path(self.tmp.name, "empty-seed")
+        selected = publish_feed.choose_update(old_dir, paths)
+        self.assertEqual(set(selected), set(IDS))
+        prior = {name: json.loads(raw) for name, raw in pair.items()}
+        for obj in prior.values():
+            obj["generated_at"] = "2026-12-28T14:55:00Z"
+        self.client = FakeDrive({name: json.dumps(obj).encode() for name, obj in prior.items()})
+        self.assertEqual(set(deliver(self.client, self.tmp.name, IDS).values()), {"updated"})
+        self.assertEqual([self.client.docs[IDS[name]] for name in IDS],
+                         [selected[name].read_bytes() for name in IDS])
+        self.assertEqual(set(deliver(self.client, self.tmp.name, IDS).values()), {"unchanged"})
+
+    def test_corrupted_readback_stops_before_marker(self):
+        original = self.client.overwrite
+        latest_id, status_id = list(IDS.values())
+        def corrupt(file_id, data, mime):
+            original(file_id, data, mime)
+            self.client.docs[file_id] += b" "
+        self.client.overwrite = corrupt
+        with self.assertRaises(DeliveryError):
+            self.run_delivery()
+        self.assertEqual(self.client.calls, [latest_id])
+        self.assertEqual(self.client.docs[status_id], self.old["status.json"])
 
 
 if __name__ == "__main__":
