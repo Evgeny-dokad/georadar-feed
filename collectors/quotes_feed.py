@@ -16,6 +16,7 @@ from collections.abc import Mapping
 import logging
 from collections import Counter
 import math
+from numbers import Real
 import json
 import os
 import time
@@ -28,6 +29,7 @@ import market_scan
 from market_calendar import NY, session as market_session, regular_close
 from publish_feed import history_dates
 from fx_contract import boi_record, fx_digest, check_boi
+from observed_scan import packet as scan_packet, bind as bind_scan
 
 INDICES = {
     "Nasdaq": "^IXIC", "S&P 500": "^GSPC",
@@ -39,6 +41,11 @@ ETFS = ["QTUM", "UFO", "ITA", "SOXX", "IGV", "CIBR", "BOTZ", "URA", "REMX",
         "XLK", "XLE", "XLF", "XLI", "XLV", "XLY", "XLU", "XLRE", "XBI",
         "IWM", "EIS", "EWT", "FXI", "GDX"]
 
+# Only US equity cash indices share the existing cash-session calendar.
+# VIX, yield proxies, currency index and commodity futures are not assumed
+# to have this calendar or comparable daily sessions.
+CASH_INDEX_SYMBOLS = frozenset(("^IXIC", "^GSPC", "^DJI", "^RUT", "^SOX"))
+NONCASH_INDEX_SYMBOLS = frozenset(INDICES.values()) - CASH_INDEX_SYMBOLS
 NOW = datetime.now(timezone.utc)
 missing, errors = [], []
 
@@ -88,30 +95,162 @@ def index_session_return(closes, sessions):
         return None
 
 
+def etf_daily_row(closes, received_at):
+    """Validate date-labelled bars for the existing US-listed ETF request.
+
+    yfinance daily batches provide exchange-date labels, not trade timestamps.
+    A current-day bar is an evolving aggregate even after the regular close;
+    neither this function nor the return label certifies a final close.
+    """
+    received = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+    if received.utcoffset() is None:
+        raise ValueError("missing ETF receipt timezone")
+    ny = received.astimezone(NY)
+    if not len(closes) or len(closes.index) != len(closes):
+        raise ValueError("missing ETF daily observations")
+    prior = None
+    for stamp in closes.index:
+        if not isinstance(stamp, datetime):
+            raise ValueError("invalid ETF date label")
+        # Daily download strips exchange time zones by default. If one is
+        # retained, accept only a midnight label in the US session calendar.
+        local = stamp if stamp.utcoffset() is None else stamp.astimezone(NY)
+        day = local.date()
+        if (local.hour or local.minute or local.second or local.microsecond
+                or day != stamp.date() or day > ny.date()
+                or (prior is not None and day <= prior)
+                or regular_close(datetime(day.year, day.month, day.day, tzinfo=NY)) is None):
+            raise ValueError("invalid ETF trading date sequence")
+        prior = day
+    raw_last = closes.iloc[-1]
+    if not isinstance(raw_last, Real) or isinstance(raw_last, bool):
+        raise ValueError("invalid ETF numeric type")
+    last = float(raw_last)
+    if not math.isfinite(last) or round(last, 4) <= 0:
+        raise ValueError("invalid ETF price")
+    today = prior == ny.date()
+    if today and ny.hour * 60 + ny.minute < 570:
+        raise ValueError("current ETF daily aggregate before regular open")
+    # Historical gaps/invalid intermediate bars independently suppress a
+    # horizon; no row-count shortcut, even for the five-session horizon.
+    def change(sessions):
+        if len(closes) < sessions + 1:
+            return None
+        values = [closes.iloc[i] for i in range(-sessions-1, 0)]
+        if any(not isinstance(v, Real) or isinstance(v, bool) for v in values):
+            return None
+        return index_session_return(closes, sessions)
+
+    row = {"v": round(last, 4), "received_at": received_at,
+           "source_at": prior.isoformat(), "source_at_kind": "bar_date",
+           "bar_date": prior.isoformat(), "date": prior.isoformat(),
+           "bar_state": "current_day_daily_aggregate" if today else "prior_session_daily_bar",
+           "return_basis": "delayed_current_daily_aggregate_vs_prior_daily_bar" if today else "delayed_prior_session_daily_bars",
+           "chg": change(1)}
+    change5 = change(5)
+    if change5 is not None:
+        row["chg5"] = change5
+    return row
+
+
 def batch_changes(symbols):
-    """1d and 5d % change from daily closes (one batch request)."""
+    """Daily-bar references in one batch; cash-index and ETF horizons require their exact sessions."""
     out = {}
     try:
         df = yf.download(symbols, period="10d", interval="1d", progress=False,
                          auto_adjust=False, group_by="ticker", threads=True)
     except Exception as e:  # noqa: BLE001
         errors.append(f"yahoo batch: {type(e).__name__}")
-        missing.extend(s for s in symbols if s in ("^DJI", "^RUT"))
+        missing.extend(s for s in symbols if s in CASH_INDEX_SYMBOLS or s in NONCASH_INDEX_SYMBOLS or s in ETFS)
         return out
     for s in symbols:
         try:
             c = df[s]["Close"].dropna()
-            exact_index = s in ("^DJI", "^RUT")
-            if len(c) < (1 if exact_index else 2):
+            if s in ETFS:
+                row = etf_daily_row(c, utcnow())
+                row.update(src="Yahoo Finance (daily bars, delayed)",
+                           url=f"https://finance.yahoo.com/quote/{s}")
+                if row["chg"] is None or "chg5" not in row:
+                    errors.append("yahoo etf: daily change unavailable for incomplete sessions")
+                out[s] = row
+                continue
+            exact_index = s in CASH_INDEX_SYMBOLS
+            reported_index = s in NONCASH_INDEX_SYMBOLS
+            if len(c) < (1 if exact_index or reported_index else 2):
                 missing.append(s)
                 continue
+            received_at = utcnow()
+            if reported_index:
+                # These existing provider instruments do not share a proven
+                # cash-equity session calendar. Preserve their own daily date
+                # label and receipt, not a market timestamp or 1d/5d return.
+                receipt = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+                if receipt.utcoffset() is None:
+                    raise ValueError("missing reported index receipt timezone")
+                receipt_day = receipt.astimezone(timezone.utc).date()
+                prior = None
+                for stamp in c.index:
+                    if not isinstance(stamp, datetime) or stamp.hour or stamp.minute or stamp.second or stamp.microsecond:
+                        raise ValueError("invalid provider daily label")
+                    day = stamp.date()  # no conversion to the US cash calendar
+                    if day > receipt_day or prior is not None and day <= prior:
+                        raise ValueError("invalid provider date sequence")
+                    prior = day
+                last = c.iloc[-1]
+                if not isinstance(last, Real) or isinstance(last, bool) or not math.isfinite(last) or round(float(last), 4) <= 0:
+                    raise ValueError("invalid reported index value")
+                label = prior.isoformat()
+                out[s] = {"v": round(float(last), 4), "received_at": received_at,
+                          "source_at": label, "source_at_kind": "bar_date", "bar_date": label, "date": label,
+                          "src": "Yahoo Finance (daily bars, reported; session unverified, not real-time)",
+                          "url": f"https://finance.yahoo.com/quote/{s}", "chg": None,
+                          "bar_state": "provider_daily_bar_unverified_session",
+                          "return_basis": "unavailable_unverified_session_calendar"}
+                continue
+            if exact_index:
+                # Daily labels, not actual market timestamps. Require the
+                # existing cash calendar and the actual receipt's ET day.
+                receipt = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+                if receipt.utcoffset() is None:
+                    raise ValueError("missing index receipt timezone")
+                received_ny = receipt.astimezone(NY)
+                prior = None
+                for stamp in c.index:
+                    if not isinstance(stamp, datetime):
+                        raise ValueError("invalid index date label")
+                    local = stamp if stamp.utcoffset() is None else stamp.astimezone(NY)
+                    day = local.date()
+                    if (local.hour or local.minute or local.second or local.microsecond
+                            or day != stamp.date() or day > received_ny.date()
+                            or (prior is not None and day <= prior)
+                            or regular_close(datetime(day.year, day.month, day.day, tzinfo=NY)) is None):
+                        raise ValueError("invalid index trading date sequence")
+                    prior = day
+                last_raw = c.iloc[-1]
+                if not isinstance(last_raw, Real) or isinstance(last_raw, bool) or not math.isfinite(last_raw) or round(float(last_raw), 4) <= 0:
+                    raise ValueError("invalid index price")
+                current_day = prior == received_ny.date()
+                if current_day and received_ny.hour * 60 + received_ny.minute < 570:
+                    raise ValueError("current cash index aggregate before regular open")
+
+                def exact_change(sessions):
+                    if len(c) < sessions + 1:
+                        return None
+                    values = [c.iloc[i] for i in range(-sessions-1, 0)]
+                    if any(not isinstance(v, Real) or isinstance(v, bool) for v in values):
+                        return None
+                    return index_session_return(c, sessions)
             last = float(c.iloc[-1])
             row = {"v": round(last, 4),
-                   "received_at": utcnow(), "source_at": str(c.index[-1].date()), "source_at_kind": "bar_date",
-                   "chg": index_session_return(c, 1) if exact_index else round((last / float(c.iloc[-2]) - 1) * 100, 3),
+                   "received_at": received_at, "source_at": str(c.index[-1].date()), "source_at_kind": "bar_date",
+                   "chg": exact_change(1) if exact_index else round((last / float(c.iloc[-2]) - 1) * 100, 3),
                    "date": str(c.index[-1].date())}
+            if exact_index:
+                row["bar_state"] = "current_day_daily_aggregate" if current_day else "prior_session_daily_bar"
+                row["return_basis"] = ("delayed_current_daily_aggregate_vs_prior_daily_bar"
+                                       if current_day else "delayed_prior_session_daily_bars")
             if len(c) >= 6:
-                change5 = index_session_return(c, 5) if exact_index else round((last / float(c.iloc[-6]) - 1) * 100, 3)
+                change5 = exact_change(5) if exact_index else round((last / float(c.iloc[-6]) - 1) * 100, 3)
                 if change5 is not None:
                     row["chg5"] = change5
             if exact_index and (row["chg"] is None or "chg5" not in row):
@@ -123,16 +262,16 @@ def batch_changes(symbols):
 
 
 def index_changes(ny):
-    """Existing daily-bar batch, with explicit cash-index source passports."""
+    """Existing daily batch: cash-session passports or unverified references."""
     raw = batch_changes(list(INDICES.values()))
     indices = {}
     for name, symbol in INDICES.items():
         if symbol not in raw:
             continue
         row = raw[symbol]
-        # Require an honest day-only observation for the newly covered US cash
-        # indices. An ETF or a receipt time cannot substitute for that index.
-        if symbol in ("^DJI", "^RUT"):
+        # Only exact US equity cash indices get a cash-session passport.
+        # An ETF or a receipt time cannot substitute for that index.
+        if symbol in CASH_INDEX_SYMBOLS:
             try:
                 day = date.fromisoformat(row["source_at"])
                 if (row.get("source_at_kind") != "bar_date" or row.get("date") != day.isoformat()
@@ -343,7 +482,7 @@ def load_hist():
     return None  # Do not replace a previously published history after unavailable input.
 
 
-def main():
+def main(observed_scan_proof=False, *, auxiliary_proof=False):
     t0 = time.time()
     os.makedirs("feed", exist_ok=True)
     sess, ny = session_ny()
@@ -351,7 +490,7 @@ def main():
     scan = market_scan.scan()
     scan_received_at = utcnow()
     errors.extend(market_scan.notes)
-    listed_only = {r[0] for r in scan if r[1] is None and market_scan.source.startswith("Nasdaq Trader")}
+    listed_only = {r[0] for r in scan if market_scan.is_directory_row(r)}
     ts = NOW.isoformat().replace("+00:00", "Z")
     hist = load_hist()
     quotes = {}
@@ -364,6 +503,9 @@ def main():
         time.sleep(20)
         yq.update(yahoo_batch(retry, chunk=50))
     for sym, price, chg_pct, chg, vol, mcap, sector, industry, exch in scan:
+        # Also reject an unsolicited Yahoo row for a noneligible primary candidate.
+        if price is None and sym not in listed_only:
+            continue
         y = yq.get(sym)
         if y:
             try:
@@ -477,6 +619,15 @@ def main():
         # and exact matching successful status. Failed status authenticates no FX.
         feed["release"]["fx_digest"] = fx_digest(fx)
         status["fx_digest"] = feed["release"]["fx_digest"]
+        if auxiliary_proof is True:
+            # Explicit local/test opt-in only; CLI/workflow remains legacy.
+            from auxiliary_integrity import auxiliary_digest
+            feed["release"]["aux_digest"] = auxiliary_digest(feed)
+            status["aux_digest"] = feed["release"]["aux_digest"]
+        if observed_scan_proof is True:
+            if market_scan.coverage.get("unique_admitted") != len(scan):
+                raise ValueError("scan coverage disagrees with admitted rows")
+            bind_scan(feed, status, scan_packet(feed, market_scan.coverage, expected))
     with open("feed/status.json", "w", encoding="utf-8") as f:
         json.dump(status, f, ensure_ascii=False, separators=(",", ":"))
     if not ok:

@@ -1,0 +1,23 @@
+# GI-11 — national retail gasoline economic release preview
+
+## Scope
+
+One official, public, keyless national civilian consumer price series: EIA weekly U.S. regular gasoline, all formulations, retail dollars per U.S. gallon, series `EMM_EPMR_PTE_NUS_DPG`. No geographic detail below the national aggregate, facilities, locations, supply/operation data, map extension, forecasts, ticker attribution or impact claims.
+
+- [Official time-series release](https://www.eia.gov/dnav/pet/hist/LeafHandler.ashx?f=W&n=PET&s=EMM_EPMR_PTE_NUS_DPG) supplies both release-date labels and the historical series.
+- [Official publication schedule](https://www.eia.gov/petroleum/gasdiesel/schedule.php) and [publication-date change notice](https://www.eia.gov/petroleum/gasdiesel/notice.php) distinguish the Monday reference price from the usual Tuesday release (Wednesday on a Monday holiday). The published morning time is approximate, not an observed release instant.
+- [Methodology](https://www.eia.gov/petroleum/gasdiesel/gas_proc-methods.php) explains that the national value is a volume-weighted retail price estimate.
+
+The feed main has no such collector. Existing terminal `coEventFeed("catalysts")` consumes `meta/catalysts.items` with `t`, `date`, `title`, `type`, source and explicit lifecycle/passport fields; no collector or DB path is altered. The **preview packet is not a production document**. It contains two candidate items in the existing event shape: one occurred official release (status estimate) and one scheduled release notice (status statement). Both use `t:""`, `type:"macro"`; event IDs derive from the series reference Monday so a changed publication date does not create a new observation. `date` is explicit release date, `published_at` date-only for the already published estimate, `observed_at` reference Monday, `received_at/retrieved_at` the real transport receipt. Future release `observed_at/published_at/actual` are null; the expected reference Monday is separately labelled as derived from documented weekly cadence. Actual publication time, event timestamp, status revision time, forecast and impact are null. No verified or LIVE claim, no inferred ticker, no fabricated source timestamp. One underlying origin, no claim of independent corroboration.
+
+## Explicit read-only use
+
+`python -m collectors.eia_retail_gas_release --fetch-preview`
+
+No default execution, no new workflow, one fixed URL HTTPS GET, 15s timeout and 512 KiB cap, redirect denied, no retry, stdout only. Uses standard environment HTTP routing and TLS validation; no application credentials, subscription, key or user identity. Reject wrong status, URL or media type; bounded bytes → UTF-8 HTML parser → unique exact series title, one publication and next-release label, exact current reference-month row and exact weekly Monday, three-decimal source value preserved as a string, no missing sentinel converted to zero. Reject malformed/conflicting date or row, stale page after indicated next release date, duplicate labels/month, future value/month, oversize, NUL, invalid UTF-8, naive or regressing receipt. Never execute or interpret scripts. SHA-256 binds bytes read by the actual transport; a manually supplied byte string is not an authenticated source receipt. A same-day scheduled notice remains just a date, not confirmation that a release has happened.
+
+## Evidence
+
+18 offline targeted tests: `python -m unittest discover -s tests -p test_eia_retail_gas_release.py -v`. Reduced factual row fixture has the three published December 2026 Mondays, synthetic regression rows explicitly distinct. No provider requests in CI. Actual one-shot final collector read on 2026-12-28 at **19:51:09.098507Z**, started 19:50:58.387203Z, HTTP200 accepted from exact URL, 198,450 bytes, SHA-256 `ac0421f3747e88c72a23bd36017817b1c709bc4471ba47db8278b2fd2bd2aecf`. National regular gasoline reference 2026-12-21 = **3.324 USD/US gallon**, release date 2026-12-22, next scheduled release 2026-12-29. Schedule page independently agrees with the two dates, but both pages originate from EIA; no independent-source count. Actual future release/value not yet verified. No raw HTML stored in repo.
+
+GI-11 remains partial. An authorized operator would review the candidate items in an isolated copy, bind to the existing catalyst intake with source clocks, compare the existing screen rendering and lifecycle/dedup behavior, and explicitly decide if/when to activate delivery. No production adapter, DB write/publish, automatic scheduler, map or UI change here. Do not promote live acceptance from this one national series.
